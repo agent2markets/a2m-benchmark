@@ -149,7 +149,7 @@ node pi/real-run.mjs normal runs/my-first-real-pi
 - https://openrouter.ai/docs/guides/routing/provider-selection
 - https://openrouter.ai/docs/client-sdks/typescript/models/maxprice
 
-## Alpaca paper 最小订单生命周期烟测（代码已备好，尚未真实执行）
+## Alpaca paper 最小订单生命周期烟测（已真实运行一次）
 
 这是独立的venue integration smoke，**不是12道合成任务的正式评测，不是A2M对照**。
 模型只得到本次client ID和固定订单规格，不获得账户凭证、持仓、历史订单或资金。
@@ -181,3 +181,11 @@ node pi/alpaca-paper-smoke.mjs execute runs/my-approved-paper-smoke
 - 本地manifest记录每个HTTP状态/耗时/实际订单状态，paper-smoke.json另记Pi调用、
   模型usage/费用和结果。HTTP fixture测试显式标为mock，不冒充真实场所证据。
 - 不要把新目录当成未知订单的重试；有未知状态时先人工核实原manifest订单。
+
+
+2026-11-25实测状态：经具体订单参数批准后，真正Pi + 指定OpenRouter模型完成
+place_order→order_status→cancel_order→order_status；Alpaca paper真实返回创建200、
+撤单204，最后原ID查询200确认canceled、filled_qty=0，无本次残留挂单。
+只创建/撤销一笔固定规格测试单，未操作其他订单/持仓。5次模型请求返回cost合计
+$0.000438624。没有运行其余合成题或A2M对照，因此这仍只是venue integration smoke。
+真实HTTP/订单ID/usage/回复证据只在本地runs，不提交仓库。
