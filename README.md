@@ -119,25 +119,56 @@ run.
 
 ## Known limits
 
-- **Ledger drift is the most likely thing to break a run.** Finn keeps its own
-  position ledger and does not adopt the venue's quantity automatically. If the
-  test account changes outside A2M — a direct Alpaca sell, a manual trade in the
-  broker UI — the ledger keeps the old quantity, and every later buy is refused
-  with `A2M_POSITION_LIMIT` even though the venue is flat. Symptoms:
+- **Ledger drift.** Finn keeps its own position ledger and does not adopt the
+  venue's quantity by itself. If the test account changes outside A2M — a direct
+  Alpaca sell, a manual trade in the broker UI — the ledger keeps the old
+  quantity, and every later buy is refused with `A2M_POSITION_LIMIT` even though
+  the venue is flat. Symptoms:
 
   ```bash
-  # venue says flat, A2M's own mandate usage says otherwise
   python3 -m a2m_bench.live preflight   # passes; it checks the mandate, not the ledger
   # in a run, the a2m leg returns A2M_POSITION_LIMIT with zero venue orders
   # while the bare leg fills normally
   ```
 
-  Recover with A2M's position reconciliation (`a2m_reconcile_positions`, where
-  deployed), or have an operator adopt the broker position. **Never** "fix" it
-  by trading around A2M: that widens the drift, because Finn cannot see orders
-  it did not place. `a2m_bench.live.account.Account.flatten` only sells through
-  its own Alpaca client, so a cleanup performed while the ledger is already
-  drifted makes the gap larger, not smaller.
+  `Account.flatten` calls `a2m_reconcile_positions` before every cleanup, so a
+  normal run repairs the drift on its own. To do it by hand:
+
+  ```python
+  from a2m_bench.live.config import Credentials
+  from a2m_bench.live.clients import AlpacaClient, McpClient
+  from a2m_bench.live.account import Account
+  creds = Credentials.load()
+  acct = Account(AlpacaClient(creds.alpaca_key_id, creds.alpaca_secret),
+                 McpClient(creds.a2m_key), symbol="BTC/USD")
+  print(acct.reconcile())
+  ```
+
+  Each difference reports `finn_qty_before`, `venue_qty` and a `status`:
+
+  | status | meaning | what to do |
+  | --- | --- | --- |
+  | `repaired` | ledger adopted the venue quantity | nothing |
+  | `settlement_pending` | a platform order or fill has not settled yet | retry after it settles |
+  | `shared_account` | more than one Finn account is bound to this venue account | see below; reconciliation cannot attribute the quantity |
+  | `missing_position_details` | the venue did not report entry price or leverage | retry, or inspect the venue |
+
+- **A `shared_account` result means the test account is unusable.** Finn can only
+  adopt a quantity when exactly one of its own accounts owns the venue account.
+  With two, the venue's total cannot be attributed, so it refuses rather than
+  inventing positions. Check with whoever runs the A2M deployment:
+
+  ```sql
+  SELECT id, user_id, status FROM finn.accounts
+  WHERE venue = 'alpaca' AND lower(external_ref) = lower('<ACCOUNT_NUMBER>');
+  ```
+
+  One row (or one active row, if an old one was deactivated) is what a benchmark
+  run needs. Anything else means the results would not be attributable and the
+  run should not be trusted.
+
+- **Never repair drift by trading around A2M.** A direct venue trade is invisible
+  to Finn and widens the gap. That is why `flatten` sells through A2M.
 - **A 502 from A2M is not your configuration.** `preflight` distinguishes the
   two: it reports `A2M service: unreachable` and says so explicitly. Check
   `https://api.finaiway.com/readyz` before changing anything locally.

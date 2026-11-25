@@ -241,6 +241,23 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.cmd == "preflight":
+        # The account must belong to exactly one Finn account, or no result is
+        # attributable. Reconcile is the cheapest way to find out and is read-only
+        # for a ledger that already agrees with the venue.
+        try:
+            recon = account.reconcile()
+            shared = [d for d in recon.get("differences", []) if d.get("status") == "shared_account"]
+        except PreconditionError as exc:
+            recon, shared = {"error": str(exc)}, []
+        if shared:
+            print("precondition failed: the venue account is shared by more than one Finn account",
+                  file=sys.stderr)
+            for d in shared:
+                print(f"  {d['instrument']}: ledger {d['finn_qty_before']} vs venue {d['venue_qty']}",
+                      file=sys.stderr)
+            print("Reconciliation cannot attribute the venue quantity, so results would not be "
+                  "attributable. Bind the test account to exactly one Finn account first.", file=sys.stderr)
+            return 1
         print(json.dumps({
             "ok": True,
             "symbol": args.symbol,
@@ -250,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             "mandate_id": rules.get("_mandate_id"),
             "alpaca_limits": next(v for v in rules["venues"] if v["venue"] == "alpaca"),
             "price_collar_bps": rules["price_collar_bps"],
+            "reconciliation": recon.get("differences", recon),
         }, indent=2, ensure_ascii=False, default=str))
         return 0
 

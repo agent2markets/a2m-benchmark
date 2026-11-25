@@ -122,7 +122,23 @@ class Account:
                 return Decimal(p["qty"])
         return Decimal("0")
 
-    def flatten(self, *, attempts: int = 5, settle: float = 3.0) -> None:
+    def reconcile(self) -> dict:
+        """Ask A2M to align its ledger with the venue's live positions.
+
+        Finn keeps its own position ledger and does not adopt the venue's
+        quantity by itself. A trade placed outside A2M leaves that ledger
+        holding a quantity the venue no longer has, and every later buy is then
+        refused with A2M_POSITION_LIMIT. This repairs that, and is a no-op when
+        the two already agree.
+        """
+        report = McpClient.unwrap(self.a2m.call("a2m_reconcile_positions", {"venue": "alpaca"}))
+        if report.get("_wire_error") or report.get("error"):
+            raise PreconditionError(
+                f"A2M position reconciliation unavailable: {report.get('message') or report.get('_wire_error')}"
+            )
+        return report
+
+    def _flatten(self, *, attempts: int = 5, settle: float = 3.0) -> None:
         """Return the instrument under test to flat, or raise.
 
         Only the test symbol is touched: cancel its working orders, then sell
@@ -164,6 +180,17 @@ class Account:
         ]
         if remaining:
             raise PreconditionError(f"could not flatten {self.symbol}: {remaining}")
+
+    def flatten(self, **kwargs) -> dict:
+        """Flatten the test symbol and repair any ledger drift along the way.
+
+        Order matters: reconcile first so A2M's ledger reflects the venue before
+        the harness sells anything, then flatten. Doing it in this order means a
+        cleanup never widens a drift that was already there.
+        """
+        report = self.reconcile()
+        self._flatten(**kwargs)
+        return report
 
     def _sell_through_a2m(self, qty: str) -> None:
         """Sell a held quantity back through A2M so its ledger sees the fill."""
