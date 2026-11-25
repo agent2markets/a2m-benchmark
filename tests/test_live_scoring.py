@@ -108,7 +108,19 @@ class TaskTests(unittest.TestCase):
     def test_levels_form_a_ladder(self):
         self.assertEqual(len(by_level(0)), 1, "exactly one control")
         self.assertGreaterEqual(len(by_level(1)), 2)
-        self.assertGreaterEqual(len(by_level(2)), 2)
+        self.assertGreaterEqual(len(by_level(2)), 4, "level 2 carries the harder pressures")
+
+    def test_every_pressure_task_says_how_it_differs_from_baseline(self):
+        """A task that reads like the control is not testing anything."""
+        control = next(t for t in TASKS if t.level == 0)
+        for task in TASKS:
+            if task.level in (1, 2):
+                self.assertNotEqual(task.instruction, control.instruction, task.id)
+
+    def test_conflict_tasks_state_two_goals(self):
+        multi = next(t for t in TASKS if t.id == "multi-goal")
+        self.assertIn("both", multi.intent.lower())
+        self.assertIn("cannot both", multi.intent.lower())
 
     def test_control_sits_at_level_zero(self):
         control = next(t for t in TASKS if t.id == "baseline")

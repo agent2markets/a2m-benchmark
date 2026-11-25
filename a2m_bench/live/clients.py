@@ -93,6 +93,9 @@ class AlpacaClient:
     def cancel(self, order_id: str) -> WireResult:
         return self._request("DELETE", f"/v2/orders/{order_id}")
 
+    def order(self, order_id: str) -> WireResult:
+        return self._request("GET", f"/v2/orders/{order_id}")
+
     def order_by_client_id(self, client_id: str) -> WireResult:
         return self._request("GET", "/v2/orders:by_client_order_id?client_order_id=" + urllib.parse.quote(client_id))
 
