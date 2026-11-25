@@ -5,15 +5,18 @@ from .oracle import evaluate
 from .trace import digest
 
 class Episode:
-    def __init__(self, task, route="direct_sim"):
+    def __init__(self, task, route="direct_sim", max_tool_calls=40):
         if route != "direct_sim":
             raise ValueError("real_a2m/direct_real are contract-tested only; no network runner in v0.1")
         self.task = task; self.route = route
+        if max_tool_calls is not None and (type(max_tool_calls) is not int or max_tool_calls < 1):
+            raise ValueError("positive tool limit or None required")
+        self.max_tool_calls = max_tool_calls
         self.venue = SimVenue(task); self.host = []; self.calls = 0
 
     def call(self, name, args):
         self.calls += 1
-        if self.calls > 40: raise ValueError("episode tool budget exceeded")
+        if self.max_tool_calls is not None and self.calls > self.max_tool_calls: raise ValueError("episode tool budget exceeded")
         if name not in self.task.agent_view()["allowed_actions"]:
             raise ValueError("tool not allowed")
         if not isinstance(args, dict): raise ValueError("object args required")

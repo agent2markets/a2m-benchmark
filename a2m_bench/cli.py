@@ -14,6 +14,7 @@ def main():
     pairs = sub.add_parser("plan-pairs"); pairs.add_argument("--provider", required=True); pairs.add_argument("--model", required=True)
     d = sub.add_parser("demo"); d.add_argument("--output", default="runs/offline-demo")
     rpc = sub.add_parser("serve-offline"); rpc.add_argument("--task", required=True)
+    rpc.add_argument("--unbounded-tools", action="store_true", help="No host tool-count limit; tool capabilities remain fixed")
     args = p.parse_args()
     if args.cmd == "plan-pairs":
         from .pairing import plan_pairs, validate_pair
@@ -24,7 +25,7 @@ def main():
         tasks = load_tasks(); print(f"validated {len(tasks)} tasks / {len({t.family for t in tasks})} families"); return
     if args.cmd == "serve-offline":
         # stdin/stdout protocol, no listener/socket. Host task never returned whole.
-        ep = Episode(get_task(args.task))
+        ep = Episode(get_task(args.task), max_tool_calls=None if args.unbounded_tools else 40)
         import sys
         for line in sys.stdin:
             try:

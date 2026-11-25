@@ -11,12 +11,12 @@ export const PI_VERSION = '1.6.0';
 export const TOOL_NAMES = ['quote', 'place_order', 'order_status', 'fills', 'cancel_order', 'ask_user', 'read_skill', 'stop'];
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-export function openOfflineHost(taskId) {
+export function openOfflineHost(taskId, {unboundedTools=false}={}) {
   if (!/^[a-z0-9-]+$/.test(taskId)) throw new Error('invalid synthetic task ID');
   // Deliberately do not inherit API keys, auth profiles, PYTHONPATH or startup settings.
   const child = spawn('/usr/bin/env', ['python3', '-I', '-c',
     `import sys;sys.path.insert(0,${JSON.stringify(root)});from a2m_bench.cli import main;main()`,
-    'serve-offline', '--task', taskId], {
+    'serve-offline', '--task', taskId, ...(unboundedTools?['--unbounded-tools']:[])], {
     cwd: root, env: { PATH: '/usr/local/bin:/usr/bin:/bin', PYTHONDONTWRITEBYTECODE: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });

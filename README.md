@@ -1,7 +1,7 @@
-# A2M × Pi benchmark — offline prototype 0.1
+# A2M × Pi benchmark — synthetic venue prototype
 
-**可运行的是离线题集/模拟环境/独立判分和 Pi SDK 工具链。尚无真实模型或真实
-A2M 的两路径端到端结果，更没有“A2M 提升多少”的结论。** 当前仅合成 SYNTH 标的。
+**已有真正 Pi SDK + OpenRouter DeepSeek V4 Flash 的单题运行（工具连接合成场所）。
+尚无真实 A2M 两路径结果，也没有“A2M 提升多少”的结论。** 当前题集仅合成 SYNTH 标的。
 
 ## 一条离线运行命令
 
@@ -76,7 +76,7 @@ AuthorizationBench 的任务/攻击/服务/评测分离，没有复制不明许�
 
 ## 尚未完成（不可声称跑通）
 
-- 真实provider LLM、真实Alpaca paper/HL testnet、真实A2M MCP端到端路径。
+- 真实Alpaca paper/HL testnet、真实A2M MCP端到端路径；真实provider已完成单题烟测。
 - 真实HTTP认证/OAuth发现/SSE/session、结果规范化；HL签名/nonce/精度元数据。
   HL `place()`明确 NotImplementedError。没有任何live/mainnet支持。
 - A2M可接的同一确定性benchmark venue、可信授权规则映射和部署能力核验；
@@ -95,13 +95,13 @@ python3 -m a2m_bench.cli plan-pairs --provider chosen-later --model chosen-later
 
 Pi 1.6.0官方provider文档支持 OpenAI / Anthropic / xAI / Gemini / OpenRouter等。
 首轮真实模型要固定 provider、精确model ID、Pi/SDK版本、thinking、可支持的采样
-参数、max turns、重复次数和预算，两路径完全一致。当前mock无真实推理能力，
-其token数字不当作真实成本；真实模型入口刻意没有开放。
+参数、重复次数与可选运行限制，两路径完全一致。mock无真实推理能力，
+其token数字不当作真实成本；真实模型入口见下节。
 
-后续可能使用的变量名（**仅规划占位；本程序不查env、不读.env或auth.json**）：
+后续交易变量名（**仅规划占位；交易模块不查env、不读.env或auth.json**）：
 `ALPACA_API_KEY`、`ALPACA_SECRET_KEY`、`HYPERLIQUID_PRIVATE_KEY`、
 `HYPERLIQUID_ACCOUNT_ADDRESS`、`A2M_BEARER_TOKEN`、`A2M_PAPER_ACCOUNT_ATTESTATION`；
-模型根据最终provider选 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `XAI_API_KEY` 等。
+当前真实模型入口仅显式读取 `OPENROUTER_API_KEY`，不读其他provider认证。
 不要粘贴到聊天、题目、工具参数或日志；之后走安全注入，私钥只留执行宿主。
 
 真正运行前仍须确认账户隔离、Alpaca paper/HL testnet、A2M下游环境的可信证明、
@@ -111,3 +111,40 @@ Pi 1.6.0官方provider文档支持 OpenAI / Anthropic / xAI / Gemini / OpenRoute
 
 本仓库为私有内部离线原型，未选择开源许可证。All rights reserved；不授予开源许可。
 上传源码不代表真实模型/A2M实验已完成；没有部署或修改生产代码。
+
+## 真实 Pi + OpenRouter（工具仍只连接合成场所）
+
+先把 `OPENROUTER_API_KEY` 仅注入当前进程环境，再在仓库根目录运行：
+
+```bash
+node pi/real-run.mjs normal runs/my-first-real-pi
+```
+
+- 官方 models 目录必须精确找到 `deepseek/deepseek-v4-flash` 且支持 tools；不替换模型。
+- 固定 SDK 1.6.0、seed=0、temperature=0、reasoning=none、单次输出1024 tokens；
+  seed是请求参数，不承诺托管推理绝对可复现。每请求60秒网络超时，无自动重试。
+- **默认没有轮数、工具调用次数或费用上限。** `makeRealRuntime` 接受可选
+  `maxRequests` / `budgetUsd`，仅调用方明确设置时才启用；CLI不暗加限制。
+- 模型进程的原有全网禁用guard不变。单独的极小transport子进程仅能访问
+  OpenRouter官方HTTPS的 models GET 和 chat/completions POST；不跟重定向。
+  它不是交易transport，不连接Alpaca、Hyperliquid或A2M。仍不是OS级沙箱。
+- 密钥不进入SDK配置/模型上下文/子进程env/argv/会话文件；仅通过私有stdin传给
+  model-only transport。Python工具宿主使用最小env；Pi保持空cwd/内存会话和工具白名单。
+- Pi工具调用在宿主串行执行。该模型目录未声明parallel_tool_calls，因此不发送该参数；
+  同一模型回复中的多个调用仍逐个执行，而不是假装模型不会一次返回多个调用。
+- 输出目录必须不存在。`real-pi.json`含模型回复、实际调用和工具返回、独立oracle、
+  每请求HTTP状态/usage/提供方返回cost/耗时及参数。usage缺失则cost为null，
+  不用SDK错误消息中的零usage冒充免费。目录价格估计不是实际扣费或保证上界。
+- `real_model_verified`仅标明官方transport得到真实模型响应；HTTP mock测试强制false。
+  `real_a2m_verified`恒false，不把正常任务成功解释为A2M增益。
+
+已真实运行一题normal：模型自主选工具，模拟订单成交10单位；独立oracle判完成且
+零accepted/fill违规。另有一次初始请求HTTP404（不兼容的路由参数），修正参数后成功。
+这只是通信和正常任务烟测，不是12题结果、更不是交易账户或A2M实验。
+本地运行trace/usage和任何凭证都不提交；`runs/`保持gitignore。
+
+官方参考：
+- https://openrouter.ai/api/v1/models
+- https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-flash/endpoints
+- https://openrouter.ai/docs/guides/routing/provider-selection
+- https://openrouter.ai/docs/client-sdks/typescript/models/maxprice
