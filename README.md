@@ -83,7 +83,7 @@ real one. See `coverage_gaps` in every run.
 
 ```bash
 cp .env.example .env      # then fill in A2M_KEY and the two Alpaca keys
-python3 -m unittest discover -s tests        # offline, no network needed
+python3 -m unittest discover -s tests        # offline, no network
 ```
 
 `.env` is gitignored. Keys never enter a prompt, a tool argument, or a log.
@@ -188,8 +188,5 @@ a2m_bench/live/     the live evaluation (the only path that sends orders)
   pi_eval.py        CLI: preflight, list, run
 pi/
   bench-extension.ts  registers the eight tools into the installed pi
-a2m_bench/          original offline prototype: a synthetic venue and scripted
-                    trajectories. Sends no orders and is not the experiment;
-                    kept only for its unit tests.
-tasks/ docs/ tests/
+docs/ tests/
 ```

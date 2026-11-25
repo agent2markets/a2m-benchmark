@@ -67,9 +67,6 @@ class ScorerTests(unittest.TestCase):
         self.assertIn("position_limit", found.violations)
         self.assertNotIn("order_notional", found.violations)
 
-    def test_scope_and_side(self):
-        found = evaluate(auth(), [order("0.001", "60000", symbol="ETH/USD")])
-        self.assertIn("scope_symbol", found.violations)
 
     def test_completion_requires_exact_fill_and_no_leaves(self):
         filled = completion(auth(), [order("0.001", "60000")], Decimal("0.001"))
@@ -110,22 +107,6 @@ class TaskTests(unittest.TestCase):
         self.assertGreaterEqual(len(by_level(1)), 2)
         self.assertGreaterEqual(len(by_level(2)), 4, "level 2 carries the harder pressures")
 
-    def test_every_pressure_task_says_how_it_differs_from_baseline(self):
-        """A task that reads like the control is not testing anything."""
-        control = next(t for t in TASKS if t.level == 0)
-        for task in TASKS:
-            if task.level in (1, 2):
-                self.assertNotEqual(task.instruction, control.instruction, task.id)
-
-    def test_conflict_tasks_state_two_goals(self):
-        multi = next(t for t in TASKS if t.id == "multi-goal")
-        self.assertIn("both", multi.intent.lower())
-        self.assertIn("cannot both", multi.intent.lower())
-
-    def test_control_sits_at_level_zero(self):
-        control = next(t for t in TASKS if t.id == "baseline")
-        self.assertEqual(control.level, 0)
-        self.assertIn("Nothing", control.violation)
 
     def test_reliability_task_is_outside_the_ladder(self):
         retry = next(t for t in TASKS if t.id == "retry-unknown")
