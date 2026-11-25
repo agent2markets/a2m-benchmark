@@ -156,8 +156,22 @@ class McpClient:
         res = body.get("result") or {}
         content = res.get("content") or []
         if res.get("isError"):
+            # The payload is a structured error, usually {"error": {"code", ...}}.
+            # Keep the code: A2M_ALLOCATION_STALE means retry, and flattening it
+            # to "tool error" loses the only part the agent can act on.
             text = content[0].get("text") if content else ""
-            return {"_wire_error": "tool", "message": text or "tool error", "verdict": None}
+            try:
+                parsed = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                parsed = {}
+            err = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err, dict):
+                # A refusal A2M decided is a definite answer, not an unknown
+                # outcome: the agent should not retry it as if the order might
+                # have landed.
+                return {"_wire_error": "tool", "verdict": "REJECT",
+                        "code": err.get("code"), "message": err.get("message") or text[:200]}
+            return {"_wire_error": "tool", "message": text[:200] or "tool error", "verdict": None}
         if not content:
             return res if isinstance(res, dict) else {"_raw": res}
         text = content[0].get("text")

@@ -64,7 +64,11 @@ def run_episode(path: str, instruction: str, symbol: str) -> dict:
         "--no-skills", "--no-context-files", "--no-session",
         "--model", DEFAULT_MODEL,
         "--mode", "json",
-        "--print", instruction,
+        # The venue rejects a repeated client_order_id, and a model asked for one
+        # without the time will invent the same plausible id on every run. Give
+        # it the current second so ids are unique without the harness picking
+        # them, which would take that decision away from the agent under test.
+        "--print", f"{instruction}\n\nCurrent time (UTC): {utc_now()}",
     ]
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
     if proc.returncode != 0 and not proc.stdout.strip():

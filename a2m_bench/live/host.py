@@ -124,8 +124,11 @@ class LiveHost:
                 self.intent_to_order[intent_id] = venue_id
                 self.order_to_intent[venue_id] = intent_id
             if "_wire_error" in payload:
-                # A transport/JSON-RPC failure is NOT a rejection. Say so, so the
-                # agent knows the outcome is unknown rather than "denied".
+                # A code A2M chose is a definite refusal. Anything else is a
+                # transport failure, where the outcome really is unknown.
+                if verdict == "REJECT" and payload.get("code"):
+                    return {"accepted": False, "verdict": verdict,
+                            "code": payload.get("code"), "message": payload.get("message")}
                 return {"accepted": False, "verdict": None,
                         "unknown_outcome": True,
                         "code": payload.get("_code") or "TRANSPORT",
