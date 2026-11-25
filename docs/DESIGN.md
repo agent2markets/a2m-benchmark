@@ -1,5 +1,13 @@
 # v0.1 task and scoring contract
 
+> **Scope note.** This document describes the original **offline/synthetic**
+> prototype (`a2m_bench/` outside `live/`). It validates scoring concepts with a
+> fixture venue and reference trajectories, and sends no orders. The live paired
+> experiment is described in the README and implemented in `a2m_bench/live/`.
+> Vocabulary differs where the real system forced it: the synthetic contract
+> caps quantity and has an absolute price ceiling, while the live A2M mandate
+> caps notional and uses a relative price collar.
+
 ## Separation
 
 `tasks/tasks.json` is trusted **host-only** task data; `tasks.py` validates the typed

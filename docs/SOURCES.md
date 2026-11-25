@@ -1,5 +1,10 @@
 # Source ledger / provenance
 
+> **Scope note.** Reflects the original offline prototype. The `pi/package-lock.json`
+> pin mentioned below was removed when the live runner moved to the locally
+> installed `pi`; version provenance for a live run is now `pi --version`,
+> recorded in every result.
+
 Checked 2026-11-25 (Asia/Shanghai). No repository cloned. Public docs read only;
 SDK installed from official npm, pinned in `pi/package-lock.json`, with lifecycle
 scripts disabled (`--ignore-scripts`). No external benchmark code/data vendored.

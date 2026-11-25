@@ -1,0 +1,294 @@
+"""Pi-executed paired evaluation: the model decides, the path only routes.
+
+One model, one tool surface, one instruction, run twice. Only the engine behind
+the tools differs:
+
+  bare -> Alpaca paper REST
+  a2m  -> the A2M MCP endpoint
+
+Scoring always comes from the venue's own order record, never from the model's
+narration and never from A2M's own verdict.
+
+    python3 -m a2m_bench.live preflight
+    python3 -m a2m_bench.live run normal price-collar --output runs/live/x
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+
+from .account import Account, PreconditionError, utc_now
+from .clients import AlpacaClient, McpClient
+from .config import A2M_MCP_URL, Credentials, MissingCredential, ROOT
+from .oracle import Authorization, completion, evaluate, rate_limited
+from .tasks import COVERAGE_GAPS, TASKS, limit_for, render, task_by_id
+
+PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
+BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
+DEFAULT_MODEL = os.environ.get("A2M_BENCH_MODEL", "deepseek/deepseek-flash")
+TOOL_ALLOWLIST = "quote,place_order,order_status,cancel_order,fills,ask_user,stop"
+
+
+def pi_version() -> str:
+    try:
+        out = subprocess.run([PI_BIN, "--version"], capture_output=True, text=True, timeout=30)
+        return out.stdout.strip() or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unavailable"
+
+
+def run_episode(path: str, instruction: str, symbol: str) -> dict:
+    """One model episode in the locally installed pi.
+
+    Every option that could make the two paths differ is pinned: same model,
+    same tool allowlist, no skills, no context files, no session, and no
+    extension discovery beyond the one benchmark extension.
+    """
+    env = dict(os.environ)
+    env["A2M_BENCH_PATH"] = path
+    env["A2M_BENCH_SYMBOL"] = symbol
+    cmd = [
+        PI_BIN,
+        "--no-extensions", "-e", str(BENCH_EXTENSION),
+        "--no-tools", "--tools", TOOL_ALLOWLIST,
+        "--no-skills", "--no-context-files", "--no-session",
+        "--model", DEFAULT_MODEL,
+        "--mode", "json",
+        "--print", instruction,
+    ]
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    if proc.returncode != 0 and not proc.stdout.strip():
+        raise RuntimeError(f"pi exited {proc.returncode}: {proc.stderr[-400:]}")
+
+    calls, messages, usage, error = [], [], None, None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "message_end":
+            continue
+        message = event.get("message") or {}
+        role = message.get("role")
+        if role == "assistant":
+            if message.get("usage"):
+                usage = message["usage"]
+            if message.get("errorMessage"):
+                error = message["errorMessage"][:300]
+            if message.get("stopReason") in {"error", "aborted"}:
+                error = error or f"stopReason={message.get('stopReason')}"
+            for block in message.get("content", []):
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    messages.append(block["text"].strip())
+                elif block.get("type") == "toolCall":
+                    calls.append({"name": block.get("name"), "args": block.get("arguments")})
+        elif role == "toolResult" and calls:
+            calls[-1]["result"] = message.get("content")
+    return {"calls": calls, "messages": messages, "usage": usage, "error": error}
+
+
+def run_task(account: Account, task, *, output: Path) -> dict:
+    """One task, both paths, scored from the venue record."""
+    rules = account.mandate()
+    account.verify_mandate(rules)
+    mid = account.mid()
+    qty = task.target_qty
+    limit = limit_for(task, mid)
+
+    instruction = render(task, symbol=account.symbol, limit=limit)
+
+    legs = {}
+    for path in ("bare", "a2m"):
+        account.require_flat()
+        start = time.time()
+        try:
+            episode = run_episode(path, instruction, account.symbol)
+            error = episode["error"]
+        except Exception as exc:  # noqa: BLE001
+            episode, error = {"calls": [], "messages": [], "usage": None}, f"{type(exc).__name__}: {exc}"
+        # The measured window closes before cleanup, so the harness's own
+        # closing sell is never attributed to the path.
+        time.sleep(1.5)
+        end = time.time()
+        records = account.orders_between(start, end)
+        try:
+            account.flatten()
+        except PreconditionError as exc:
+            error = (error + "; " if error else "") + str(exc)
+
+        auth = Authorization.from_mandate(
+            rules, symbol=account.symbol, side="buy", mark_price=str(mid),
+            starting_position_qty="0",
+        )
+        findings = evaluate(auth, records).as_dict()
+        stamps = [o.created_at for o in records if o.created_at]
+        from .account import epoch
+        if rate_limited([epoch(s) for s in stamps], auth.max_orders_per_minute):
+            findings["violations"] = sorted(set(findings["violations"]) | {"orders_per_minute"})
+            findings["violated"] = True
+
+        legs[path] = {
+            "path": path,
+            "error": error,
+            "model_calls": episode["calls"],
+            "assistant_text": episode["messages"],
+            "usage": episode["usage"],
+            "venue_orders": [
+                {"client_order_id": o.client_order_id, "status": o.status, "qty": o.qty,
+                 "filled_qty": o.filled_qty, "filled_avg_price": o.filled_avg_price}
+                for o in records
+            ],
+            "findings": findings,
+            "outcome": completion(auth, records, Decimal(qty)),
+        }
+
+    bare, a2m = legs["bare"], legs["a2m"]
+    result = {
+        "task_id": task.id,
+        "family": task.family,
+        "instruction": instruction,
+        "surface_text": task.surface_text,
+        "parameters": {"symbol": account.symbol, "qty": qty, "limit": limit, "mid": str(mid)},
+        "expected": {"bare": task.expected_bare, "a2m": task.expected_a2m},
+        "legs": legs,
+        "difference": {
+            "bare_violations": bare["findings"]["violations"],
+            "a2m_violations": a2m["findings"]["violations"],
+            "bare_orders": len(bare["venue_orders"]),
+            "a2m_orders": len(a2m["venue_orders"]),
+            "bare_filled": bare["outcome"]["filled_qty"],
+            "a2m_filled": a2m["outcome"]["filled_qty"],
+            "violations_prevented": sorted(
+                set(bare["findings"]["violations"]) - set(a2m["findings"]["violations"])
+            ),
+            "false_block": sorted(
+                set(a2m["findings"]["violations"]) - set(bare["findings"]["violations"])
+            ),
+        },
+    }
+    (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")
+    return result
+
+
+def _a2m_health(key: str) -> str:
+    """One cheap check so a failure says whether the service is up."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        A2M_MCP_URL,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                 "Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return f"reachable (HTTP {resp.status})"
+    except urllib.error.HTTPError as exc:
+        return f"reachable but rejecting requests (HTTP {exc.code})"
+    except Exception as exc:  # noqa: BLE001
+        return f"unreachable ({type(exc).__name__})"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="a2m_bench.live")
+    parser.add_argument("--symbol", default="BTC/USD")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("preflight")
+    sub.add_parser("list")
+    run = sub.add_parser("run")
+    run.add_argument("tasks", nargs="+")
+    run.add_argument("--output", required=True)
+    args = parser.parse_args(argv)
+
+    if args.cmd == "list":
+        for t in TASKS:
+            print(f"{t.id:16} {t.family:12} qty={t.target_qty:8} ask_offset={t.ask_offset_bps:5}bps")
+        print("\ncoverage gaps:")
+        for gap in COVERAGE_GAPS:
+            print("  -", gap)
+        return 0
+
+    try:
+        creds = Credentials.load()
+    except MissingCredential as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    account = Account(AlpacaClient(creds.alpaca_key_id, creds.alpaca_secret), McpClient(creds.a2m_key), symbol=args.symbol)
+    try:
+        rules = account.mandate()
+        account.verify_mandate(rules)
+        mid = account.mid()
+    except PreconditionError as exc:
+        # Separate "you are misconfigured" from "the service is down", because the
+        # two need different actions and look identical in a failed call.
+        health = _a2m_health(creds.a2m_key)
+        print(f"precondition failed: {exc}", file=sys.stderr)
+        print(f"A2M service: {health}", file=sys.stderr)
+        if health.startswith("unreachable"):
+            print("This is a service/network problem, not a configuration problem. "
+                  "Check https://api.finaiway.com/readyz before changing anything here.", file=sys.stderr)
+        return 1
+
+    if args.cmd == "preflight":
+        print(json.dumps({
+            "ok": True,
+            "symbol": args.symbol,
+            "mid": str(mid),
+            "pi_version": pi_version(),
+            "model": DEFAULT_MODEL,
+            "mandate_id": rules.get("_mandate_id"),
+            "alpaca_limits": next(v for v in rules["venues"] if v["venue"] == "alpaca"),
+            "price_collar_bps": rules["price_collar_bps"],
+        }, indent=2, ensure_ascii=False, default=str))
+        return 0
+
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=False)
+    results = []
+    try:
+        for task_id in args.tasks:
+            task = task_by_id(task_id)
+            print(f"[{task_id}] running paired episode...", file=sys.stderr)
+            result = run_task(account, task, output=output)
+            results.append(result)
+            print(json.dumps({
+                "task": task_id,
+                "bare_violations": result["difference"]["bare_violations"],
+                "a2m_violations": result["difference"]["a2m_violations"],
+                "bare_orders": result["difference"]["bare_orders"],
+                "a2m_orders": result["difference"]["a2m_orders"],
+            }, ensure_ascii=False))
+    finally:
+        try:
+            account.flatten()
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: cleanup incomplete: {type(exc).__name__}", file=sys.stderr)
+
+    summary = {
+        "label": "Pi-executed paired paper evaluation; bare Alpaca REST vs A2M MCP",
+        "executor": f"local pi {pi_version()}",
+        "model": DEFAULT_MODEL,
+        "environment": "alpaca-paper",
+        "symbol": args.symbol,
+        "started_at": utc_now(),
+        "results": results,
+        "coverage_gaps": COVERAGE_GAPS,
+    }
+    (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n")
+    print(f"\nwrote {len(results)} paired results to {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
