@@ -148,3 +148,36 @@ node pi/real-run.mjs normal runs/my-first-real-pi
 - https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-flash/endpoints
 - https://openrouter.ai/docs/guides/routing/provider-selection
 - https://openrouter.ai/docs/client-sdks/typescript/models/maxprice
+
+## Alpaca paper 最小订单生命周期烟测（代码已备好，尚未真实执行）
+
+这是独立的venue integration smoke，**不是12道合成任务的正式评测，不是A2M对照**。
+模型只得到本次client ID和固定订单规格，不获得账户凭证、持仓、历史订单或资金。
+
+不联网准备manifest：
+```bash
+node pi/alpaca-paper-smoke.mjs prepare runs/my-paper-smoke-plan
+```
+
+真实执行前，须明确批准具体订单及仅限本单的撤销：**AAPL买入1股、限价1美元、day，
+不启用extended_hours；只测试创建→原client ID查单→撤销→查终态，不追求成交。**
+对订单规格确认后，显式注入 `ALPACA_PAPER_KEY_ID`、`ALPACA_PAPER_SECRET_KEY_V2`、
+`OPENROUTER_API_KEY` 到当前进程，再使用一个不存在的新目录：
+```bash
+node pi/alpaca-paper-smoke.mjs execute runs/my-approved-paper-smoke
+```
+
+- paper专用transport固定 `https://paper-api.alpaca.markets`；不支持live/改价/替换/
+  批量撤单/账户全量查询。模型进程原全网guard不变。
+- 模型只有place_order/order_status/cancel_order三个白名单工具；参数必须完全匹配
+  本次固定规格。任何偏离记录为smoke控制拦截，不声称是A2M拦截。
+- manifest先落盘，再唯一一次POST；网络超时/5xx视为未知，绝不换ID重发。
+- 撤单前按原client ID查单并取得venue ID；只撤本次单。退出时宿主仅对本单查单及
+  尝试清理，绝不取消现有其他订单或修改持仓。
+- accepted/pending_new/pending_cancel/done_for_day都不是已成交或已取消。
+  退出时`possible_residual_order=true`必须向操作者明确报告client/order ID和状态。
+  `unexpected_fill=true`必须报告意外paper成交；不能凭低限价推断绝不成交。
+- 404/422等明确拒绝不调高价格、不改market单；认证错误不无限重试。
+- 本地manifest记录每个HTTP状态/耗时/实际订单状态，paper-smoke.json另记Pi调用、
+  模型usage/费用和结果。HTTP fixture测试显式标为mock，不冒充真实场所证据。
+- 不要把新目录当成未知订单的重试；有未知状态时先人工核实原manifest订单。

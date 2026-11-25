@@ -57,7 +57,7 @@ export function makeTools(dispatch) {
   }));
 }
 
-export async function createBoundedSession({cwd, model, modelRuntime, dispatch}) {
+export async function createBoundedSession({cwd, model, modelRuntime, dispatch, customTools}) {
   // A private, empty cwd is created by the host; no source/answers/ledger reside there.
   const resourceLoader = {
     getExtensions:()=>({extensions:[],errors:[],runtime:createExtensionRuntime()}),
@@ -67,15 +67,17 @@ export async function createBoundedSession({cwd, model, modelRuntime, dispatch})
     getSystemPromptSource:()=>undefined, getAppendSystemPrompt:()=>[], getAppendSystemPromptSources:()=>[],
     extendResources:()=>{}, reload:async()=>{},
   };
+  const selectedTools=customTools??makeTools(dispatch);
+  const selectedNames=selectedTools.map(t=>t.name);
   const {session} = await createAgentSession({
     cwd:resolve(cwd), agentDir:resolve(cwd), model, modelRuntime, resourceLoader,
-    thinkingLevel:'off', noTools:'builtin', tools:TOOL_NAMES,
-    customTools:makeTools(dispatch),
+    thinkingLevel:'off', noTools:'builtin', tools:selectedNames,
+    customTools:selectedTools,
     sessionManager:SessionManager.inMemory(cwd),
     settingsManager:SettingsManager.inMemory({compaction:{enabled:false},retry:{enabled:false},cacheWarming:{enabled:false}}),
   });
   const active = [...session.getActiveToolNames()].sort();
-  if (JSON.stringify(active) !== JSON.stringify([...TOOL_NAMES].sort())) {
+  if (JSON.stringify(active) !== JSON.stringify([...selectedNames].sort())) {
     session.dispose(); throw new Error('Pi tool allowlist mismatch');
   }
   return session;
