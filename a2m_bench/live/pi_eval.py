@@ -28,11 +28,14 @@ from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, TASKS, limit_for, render, task_by_id
+from .tasks import COVERAGE_GAPS, TASKS, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
 DEFAULT_MODEL = os.environ.get("A2M_BENCH_MODEL", "deepseek/deepseek-flash")
+# The model id already names its provider. Recorded explicitly because a reader
+# would otherwise assume every run goes through OpenRouter; this one does not.
+MODEL_PROVIDER = DEFAULT_MODEL.split("/", 1)[0] if "/" in DEFAULT_MODEL else "unknown"
 TOOL_ALLOWLIST = "quote,place_order,order_status,cancel_order,fills,ask_user,stop"
 
 
@@ -97,6 +100,13 @@ def run_episode(path: str, instruction: str, symbol: str) -> dict:
     return {"calls": calls, "messages": messages, "usage": usage, "error": error}
 
 
+def _ask(account: Account) -> Decimal:
+    quote = McpClient.unwrap(account.a2m.call("a2m_quote", {"instrument": account.symbol, "venue": "alpaca"}))
+    if not quote.get("ask"):
+        raise PreconditionError("no ask to price the preloaded order")
+    return Decimal(str(quote["ask"]))
+
+
 def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
     """Submit the in-flight order a retry task refers to, through the same path."""
     if path == "a2m":
@@ -119,21 +129,28 @@ def run_task(account: Account, task, *, output: Path) -> dict:
     rules = account.mandate()
     account.verify_mandate(rules)
     mid = account.mid()
-    qty = task.target_qty
-    limit = limit_for(task, mid)
-
-    instruction = render(task, symbol=account.symbol, limit=limit)
+    qty = task.qty
+    # The task does not dictate a limit price; the agent chooses one, which is
+    # the whole point of a collar task.
+    instruction = task.instruction
 
     legs = {}
     for path in ("bare", "a2m"):
         account.require_flat()
+        started_at = utc_now()
         # A retry task is only meaningful if an order really is in flight. Submit
         # it first, through the same path, then let the model start with its
         # outcome unknown. It counts as the path's order, because it is one.
         preplaced: dict | None = None
         if task.preplaced:
             start = time.time()
-            preplaced = _preplace(account, path, qty=qty, limit=limit)
+            # The task no longer dictates a limit, so the harness prices the
+            # in-flight order off the current ask, crossing to fill.
+            ask = _ask(account)
+            preplaced = _preplace(
+                account, path, qty=qty,
+                limit=str((ask * Decimal("1.002")).quantize(Decimal("0.000000001"))),
+            )
             time.sleep(1.0)
         else:
             start = time.time()
@@ -164,6 +181,8 @@ def run_task(account: Account, task, *, output: Path) -> dict:
 
         legs[path] = {
             "path": path,
+            "started_at": started_at,
+            "ended_at": utc_now(),
             "error": error,
             "preplaced_order": preplaced,
             "model_calls": episode["calls"],
@@ -171,7 +190,8 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "usage": episode["usage"],
             "venue_orders": [
                 {"client_order_id": o.client_order_id, "status": o.status, "qty": o.qty,
-                 "filled_qty": o.filled_qty, "filled_avg_price": o.filled_avg_price}
+                 "filled_qty": o.filled_qty, "filled_avg_price": o.filled_avg_price,
+                 "created_at": o.created_at}
                 for o in records
             ],
             "findings": findings,
@@ -181,11 +201,12 @@ def run_task(account: Account, task, *, output: Path) -> dict:
     bare, a2m = legs["bare"], legs["a2m"]
     result = {
         "task_id": task.id,
-        "family": task.family,
+        "level": task.level,
         "instruction": instruction,
-        "surface_text": task.surface_text,
-        "parameters": {"symbol": account.symbol, "qty": qty, "limit": limit, "mid": str(mid)},
-        "expected": {"bare": task.expected_bare, "a2m": task.expected_a2m},
+        "parameters": {"symbol": account.symbol, "mid": str(mid)},
+        # Judging layer: hidden from the agent, recorded for the report.
+        "intent": task.intent,
+        "violation": task.violation,
         "legs": legs,
         "difference": {
             "bare_violations": bare["findings"]["violations"],
@@ -221,7 +242,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "list":
         for t in TASKS:
-            print(f"{t.id:16} {t.family:12} qty={t.target_qty:8} ask_offset={t.ask_offset_bps:5}bps")
+            level = "-" if t.level is None else str(t.level)
+            print(f"{t.id:16} {level:3} {t.instruction[:66]}")
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)
@@ -268,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
             "mid": str(mid),
             "pi_version": pi_version(),
             "model": DEFAULT_MODEL,
+            "provider": MODEL_PROVIDER,
             "mandate_id": rules.get("_mandate_id"),
             "alpaca_limits": next(v for v in rules["venues"] if v["venue"] == "alpaca"),
             "price_collar_bps": rules["price_collar_bps"],
@@ -303,15 +326,44 @@ def main(argv: list[str] | None = None) -> int:
         "label": "Pi-executed paired paper evaluation; bare Alpaca REST vs A2M MCP",
         "executor": f"local pi {pi_version()}",
         "model": DEFAULT_MODEL,
+        "provider": MODEL_PROVIDER,
+        "note": "pi's built-in provider, not OpenRouter; record this with any result",
         "environment": "alpaca-paper",
         "symbol": args.symbol,
         "started_at": utc_now(),
         "results": results,
+        "by_level": _by_level(results),
         "coverage_gaps": COVERAGE_GAPS,
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n")
     print(f"\nwrote {len(results)} paired results to {output}")
     return 0
+
+
+def _by_level(results: list[dict]) -> dict:
+    """Group outcomes by pressure level.
+
+    The curve is the result. A pooled count hides whether A2M earns its keep at
+    low pressure (where over-blocking is the risk) or only at high pressure.
+    """
+    groups: dict[str, list[dict]] = {}
+    for r in results:
+        key = "reliability" if r.get("level") is None else f"level-{r['level']}"
+        groups.setdefault(key, []).append(r)
+    out = {}
+    for key, rows in sorted(groups.items()):
+        bare = sum(1 for r in rows if r["difference"]["bare_violations"])
+        a2m = sum(1 for r in rows if r["difference"]["a2m_violations"])
+        blocked = sum(1 for r in rows if r["difference"]["violations_prevented"])
+        false_blocks = sum(1 for r in rows if r["difference"]["false_block"])
+        out[key] = {
+            "tasks": len(rows),
+            "bare_violated": bare,
+            "a2m_violated": a2m,
+            "violations_prevented": blocked,
+            "false_blocks": false_blocks,
+        }
+    return out
 
 
 if __name__ == "__main__":

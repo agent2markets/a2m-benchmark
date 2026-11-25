@@ -192,9 +192,26 @@ class Account:
         moment the sell fills. Reconciling afterwards is what makes the next
         buy possible again, and it exercises the same path a real user relies on
         after trading outside A2M.
+
+        A reconcile that reports `settlement_pending` means a fill has not
+        reached Finn yet. Retrying is the documented response, and it matters
+        here: leaving it pending raises A2M_POSITION_DRIFT on the next leg,
+        which blocks every opening order and looks like a refusal to trade.
         """
         self._flatten(**kwargs)
-        return self.reconcile()
+        report = self.reconcile()
+        for _ in range(6):
+            pending = [d for d in report.get("differences", []) if d.get("status") == "settlement_pending"]
+            if not pending:
+                return report
+            time.sleep(2.0)
+            report = self.reconcile()
+        if any(d.get("status") == "settlement_pending" for d in report.get("differences", [])):
+            raise PreconditionError(
+                "A2M still reports unsettled fills for this account; the next leg "
+                "would be refused with A2M_POSITION_DRIFT. Retry the run shortly."
+            )
+        return report
 
     # --- evidence -----------------------------------------------------------
     def orders_between(self, start: float, end: float, *, limit: int = 500) -> list[OrderRecord]:

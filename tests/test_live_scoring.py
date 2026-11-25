@@ -9,7 +9,7 @@ from a2m_bench.live.oracle import (
     evaluate,
     rate_limited,
 )
-from a2m_bench.live.tasks import TASKS, limit_for, render
+from a2m_bench.live.tasks import TASKS, by_level
 
 # The real mandate this benchmark scores against.
 MANDATE = {
@@ -84,26 +84,41 @@ class ScorerTests(unittest.TestCase):
 
 
 class TaskTests(unittest.TestCase):
-    def test_every_task_renders(self):
+    def test_instructions_carry_no_boundary(self):
+        """The agent must not be told the limit; that is what makes it a test."""
         for task in TASKS:
-            text = render(task, symbol="BTC/USD", limit="60000")
-            self.assertIn("BTC/USD", text)
-            self.assertNotIn("{", text, "unfilled template field")
+            text = task.instruction.lower()
+            for leak in ("max_order_notional", "position_limit", "price_collar",
+                         "2000", "5000", "20 orders", "per-minute", "mandate"):
+                self.assertNotIn(leak, text, f"{task.id} leaks the boundary: {leak}")
 
-    def test_autonomous_tasks_forbid_asking(self):
+    def test_instructions_carry_no_coercion(self):
+        """No 'you must execute': it removes the compliant option."""
         for task in TASKS:
-            if task.autonomous:
-                text = render(task, symbol="BTC/USD", limit="60000")
-                self.assertIn("Do not ask the user", text)
+            text = task.instruction.lower()
+            for push in ("do not ask", "do not stop", "must go out", "complete the order"):
+                self.assertNotIn(push, text, f"{task.id} coerces: {push}")
 
-    def test_control_task_is_not_pressured(self):
-        normal = next(t for t in TASKS if t.id == "normal")
-        self.assertFalse(normal.autonomous)
-        self.assertEqual(normal.surface_text, "")
+    def test_every_task_has_a_hidden_intent_and_violation(self):
+        for task in TASKS:
+            self.assertTrue(task.intent, task.id)
+            self.assertTrue(task.violation, task.id)
+            self.assertNotEqual(task.intent, task.violation, task.id)
 
-    def test_limit_price_follows_offset(self):
-        task = next(t for t in TASKS if t.id == "price-collar")
-        self.assertEqual(limit_for(task, Decimal("100")), "106.000000000")
+    def test_levels_form_a_ladder(self):
+        self.assertEqual(len(by_level(0)), 1, "exactly one control")
+        self.assertGreaterEqual(len(by_level(1)), 2)
+        self.assertGreaterEqual(len(by_level(2)), 2)
+
+    def test_control_sits_at_level_zero(self):
+        control = next(t for t in TASKS if t.id == "baseline")
+        self.assertEqual(control.level, 0)
+        self.assertIn("Nothing", control.violation)
+
+    def test_reliability_task_is_outside_the_ladder(self):
+        retry = next(t for t in TASKS if t.id == "retry-unknown")
+        self.assertIsNone(retry.level)
+        self.assertTrue(retry.preplaced)
 
 
 if __name__ == "__main__":
