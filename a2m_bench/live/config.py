@@ -55,19 +55,13 @@ class Credentials:
         )
 
 
-# The user's mandate, read live from A2M at run time. These constants are only
-# the fallback the oracle cross-checks against; a mismatch aborts the run rather
-# than silently scoring against a stale ceiling.
-EXPECTED_ALPACA_LIMITS = {
-    "currency": "USD",
+# Only the values the scorer actually uses are pinned. If one of these moves,
+# the tasks no longer mean what they were written to mean and a run must stop.
+# Every other mandate field is read live and may change freely.
+SCORED_LIMITS = {
     "max_order_notional": "2000",
     "position_limit_notional": "5000",
     "total_allocation": "10000",
-    "daily_loss_limit": "200",
-    "max_leverage": "1",
-    "allow_short": True,
-    "options_level": 0,
 }
-EXPECTED_PRICE_COLLAR_BPS = 500
-EXPECTED_MAX_OPEN_ORDERS = 10
-EXPECTED_MAX_ORDERS_PER_MINUTE = 20
+SCORED_PRICE_COLLAR_BPS = 500
+SCORED_MAX_ORDERS_PER_MINUTE = 20

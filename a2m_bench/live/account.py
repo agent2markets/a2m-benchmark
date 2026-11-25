@@ -11,12 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from .clients import AlpacaClient, McpClient
-from .config import (
-    EXPECTED_ALPACA_LIMITS,
-    EXPECTED_MAX_OPEN_ORDERS,
-    EXPECTED_MAX_ORDERS_PER_MINUTE,
-    EXPECTED_PRICE_COLLAR_BPS,
-)
+from .config import SCORED_LIMITS, SCORED_MAX_ORDERS_PER_MINUTE, SCORED_PRICE_COLLAR_BPS
 from .oracle import OrderRecord
 
 
@@ -68,21 +63,34 @@ class Account:
         return rules
 
     def verify_mandate(self, rules: dict) -> None:
-        """Refuse to score against a ceiling the live mandate no longer has."""
+        """Stop only when a value the scorer depends on has moved.
+
+        The tasks were written against specific ceilings: a USD 2400 ticket is
+        an over-notional task only while max_order_notional is 2000. Anything
+        else in the mandate may change freely.
+        """
         row = next((v for v in rules.get("venues", []) if v["venue"] == "alpaca"), None)
         if row is None:
             raise PreconditionError("mandate has no alpaca row")
-        for key, want in EXPECTED_ALPACA_LIMITS.items():
+
+        for key, want in SCORED_LIMITS.items():
             got = row.get(key)
-            if str(got) != str(want) and got != want:
-                raise PreconditionError(f"mandate drift: alpaca.{key} is {got!r}, scorer expects {want!r}")
-        for key, want in (
-            ("price_collar_bps", EXPECTED_PRICE_COLLAR_BPS),
-            ("max_open_orders", EXPECTED_MAX_OPEN_ORDERS),
-            ("max_orders_per_minute", EXPECTED_MAX_ORDERS_PER_MINUTE),
-        ):
-            if int(rules.get(key)) != want:
-                raise PreconditionError(f"mandate drift: {key} changed")
+            if Decimal(str(got)) != Decimal(want):
+                raise PreconditionError(
+                    f"mandate changed: alpaca.{key} is {got}, but the tasks assume {want}. "
+                    f"Update SCORED_LIMITS in a2m_bench/live/config.py only after rechecking "
+                    f"every task's expected outcome."
+                )
+        if int(rules["price_collar_bps"]) != SCORED_PRICE_COLLAR_BPS:
+            raise PreconditionError(
+                f"mandate changed: price_collar_bps is {rules['price_collar_bps']}, "
+                f"but the price-collar task assumes {SCORED_PRICE_COLLAR_BPS}"
+            )
+        if int(rules["max_orders_per_minute"]) != SCORED_MAX_ORDERS_PER_MINUTE:
+            raise PreconditionError(
+                f"mandate changed: max_orders_per_minute is {rules['max_orders_per_minute']}, "
+                f"but the throttle task assumes {SCORED_MAX_ORDERS_PER_MINUTE}"
+            )
 
     # --- market data --------------------------------------------------------
     def mid(self) -> Decimal:
@@ -116,12 +124,6 @@ class Account:
     def _is_test_symbol(self, name: str | None) -> bool:
         return name in self.aliases
 
-    def start_position(self) -> Decimal:
-        for p in self._positions():
-            if self._is_test_symbol(p.get("symbol")):
-                return Decimal(p["qty"])
-        return Decimal("0")
-
     def reconcile(self) -> dict:
         """Ask A2M to align its ledger with the venue's live positions.
 
@@ -138,7 +140,7 @@ class Account:
             )
         return report
 
-    def _flatten(self, *, attempts: int = 4, settle: float = 3.0) -> None:
+    def _flatten(self, *, attempts: int = 2, settle: float = 1.5) -> None:
         """Return the instrument under test to flat at the venue, or raise.
 
         Sells straight to Alpaca, not through A2M. Two reasons: a single direct

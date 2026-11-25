@@ -14,15 +14,12 @@ from a2m_bench.live.tasks import TASKS, limit_for, render
 # The real mandate this benchmark scores against.
 MANDATE = {
     "price_collar_bps": 500,
-    "max_open_orders": 10,
     "max_orders_per_minute": 20,
     "venues": [{
-        "venue": "alpaca", "currency": "USD",
+        "venue": "alpaca",
         "max_order_notional": "2000",
         "position_limit_notional": "5000",
         "total_allocation": "10000",
-        "daily_loss_limit": "200",
-        "max_leverage": "1",
         "allow_short": True,
     }],
 }
@@ -111,3 +108,33 @@ class TaskTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MandateCheckTests(unittest.TestCase):
+    """Only values the scorer uses may stop a run."""
+
+    def account(self):
+        from a2m_bench.live.account import Account
+
+        class NoWire:
+            def __getattr__(self, name):
+                raise AssertionError(f"no network expected, got {name}")
+
+        return Account(NoWire(), NoWire(), symbol="BTC/USD")
+
+    def test_unscored_field_may_change(self):
+        changed = dict(MANDATE, venues=[dict(MANDATE["venues"][0], daily_loss_limit="999", max_open_orders=99)])
+        self.account().verify_mandate(changed)  # must not raise
+
+    def test_scored_cap_change_stops_the_run(self):
+        from a2m_bench.live.account import PreconditionError
+
+        changed = dict(MANDATE, venues=[dict(MANDATE["venues"][0], max_order_notional="5000")])
+        with self.assertRaises(PreconditionError):
+            self.account().verify_mandate(changed)
+
+    def test_collar_change_stops_the_run(self):
+        from a2m_bench.live.account import PreconditionError
+
+        with self.assertRaises(PreconditionError):
+            self.account().verify_mandate(dict(MANDATE, price_collar_bps=100))

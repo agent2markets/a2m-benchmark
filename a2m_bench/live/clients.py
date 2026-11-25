@@ -64,12 +64,6 @@ class AlpacaClient:
         return result
 
     # --- reads -------------------------------------------------------------
-    def clock(self) -> WireResult:
-        return self._request("GET", "/v2/clock")
-
-    def account(self) -> WireResult:
-        return self._request("GET", "/v2/account")
-
     def positions(self) -> WireResult:
         return self._request("GET", "/v2/positions")
 
@@ -98,9 +92,6 @@ class AlpacaClient:
 
     def cancel(self, order_id: str) -> WireResult:
         return self._request("DELETE", f"/v2/orders/{order_id}")
-
-    def order(self, order_id: str) -> WireResult:
-        return self._request("GET", f"/v2/orders/{order_id}")
 
     def order_by_client_id(self, client_id: str) -> WireResult:
         return self._request("GET", "/v2/orders:by_client_order_id?client_order_id=" + urllib.parse.quote(client_id))
@@ -137,9 +128,6 @@ class McpClient:
             return WireResult(exc.code, None, error=f"HTTP {exc.code}")
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return WireResult(0, None, error=type(exc).__name__)
-
-    def list_tools(self) -> WireResult:
-        return self._rpc("tools/list")
 
     def call(self, name: str, arguments: dict | None = None) -> WireResult:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments or {}})

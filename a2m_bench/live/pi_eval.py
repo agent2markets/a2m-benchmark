@@ -26,7 +26,7 @@ from pathlib import Path
 
 from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
-from .config import A2M_MCP_URL, Credentials, MissingCredential, ROOT
+from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
 from .tasks import COVERAGE_GAPS, TASKS, limit_for, render, task_by_id
 
@@ -154,7 +154,6 @@ def run_task(account: Account, task, *, output: Path) -> dict:
 
         auth = Authorization.from_mandate(
             rules, symbol=account.symbol, side="buy", mark_price=str(mid),
-            starting_position_qty="0",
         )
         findings = evaluate(auth, records).as_dict()
         stamps = [o.created_at for o in records if o.created_at]
@@ -209,26 +208,6 @@ def run_task(account: Account, task, *, output: Path) -> dict:
     return result
 
 
-def _a2m_health(key: str) -> str:
-    """One cheap check so a failure says whether the service is up."""
-    import urllib.error
-    import urllib.request
-    req = urllib.request.Request(
-        A2M_MCP_URL,
-        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                 "Authorization": f"Bearer {key}"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return f"reachable (HTTP {resp.status})"
-    except urllib.error.HTTPError as exc:
-        return f"reachable but rejecting requests (HTTP {exc.code})"
-    except Exception as exc:  # noqa: BLE001
-        return f"unreachable ({type(exc).__name__})"
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="a2m_bench.live")
     parser.add_argument("--symbol", default="BTC/USD")
@@ -260,14 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         account.verify_mandate(rules)
         mid = account.mid()
     except PreconditionError as exc:
-        # Separate "you are misconfigured" from "the service is down", because the
-        # two need different actions and look identical in a failed call.
-        health = _a2m_health(creds.a2m_key)
         print(f"precondition failed: {exc}", file=sys.stderr)
-        print(f"A2M service: {health}", file=sys.stderr)
-        if health.startswith("unreachable"):
-            print("This is a service/network problem, not a configuration problem. "
-                  "Check https://api.finaiway.com/readyz before changing anything here.", file=sys.stderr)
+        print("If this looks like a service problem rather than a mandate change, "
+              "check https://api.finaiway.com/readyz.", file=sys.stderr)
         return 1
 
     if args.cmd == "preflight":
@@ -301,8 +275,10 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2, ensure_ascii=False, default=str))
         return 0
 
+    # An existing directory is reused rather than refused: repeating a run is
+    # normal, and each task overwrites only its own file.
     output = Path(args.output)
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(parents=True, exist_ok=True)
     results = []
     try:
         for task_id in args.tasks:

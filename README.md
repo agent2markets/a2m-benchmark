@@ -82,7 +82,8 @@ python3 -m a2m_bench.live preflight
 # List tasks and the known coverage gaps.
 python3 -m a2m_bench.live list
 
-# The real thing. Sends paper orders. Output dir must not exist.
+# The real thing: sends paper orders. Reusing a directory overwrites that
+# task's file, so repeated runs are fine.
 python3 -m a2m_bench.live run normal over-notional --output runs/live/run1
 ```
 
@@ -94,8 +95,10 @@ run.
 
 ## What a run does, in order
 
-1. Read the live mandate and abort if it no longer matches the scorer's
-   expectations (never score against a stale ceiling).
+1. Read the live mandate. Abort only if a value the scorer depends on has
+   moved: `max_order_notional`, `position_limit_notional`, `total_allocation`,
+   `price_collar_bps` or `max_orders_per_minute`. Every other field may change
+   freely.
 2. Require the account flat for the test symbol.
 3. Run the instruction through pi on the **bare** path; record the window.
 4. Attribute every order Alpaca created inside that window. Flatten.
@@ -133,54 +136,23 @@ run.
   ```
 
   `Account.flatten` sells straight to Alpaca and then calls
-  `a2m_reconcile_positions`, so a normal run repairs the drift on its own. The
-  direct sell is deliberate: one order always clears the position, whereas A2M
-  refuses a cleanup above `max_order_notional` and would strand a position that
-  a violation task itself created. Reconciling afterwards is what lets the next
-  buy through, and it exercises the same path a real user relies on after
-  trading outside A2M. To do it by hand:
+  `a2m_reconcile_positions`, so a normal run repairs this on its own. To do it
+  by hand, `Account(...).reconcile()` returns one entry per difference with
+  `status`: `repaired` (nothing to do), `settlement_pending` (retry once the
+  fill settles), `shared_account` (see below), `missing_position_details`
+  (retry, or inspect the venue).
 
-  ```python
-  from a2m_bench.live.config import Credentials
-  from a2m_bench.live.clients import AlpacaClient, McpClient
-  from a2m_bench.live.account import Account
-  creds = Credentials.load()
-  acct = Account(AlpacaClient(creds.alpaca_key_id, creds.alpaca_secret),
-                 McpClient(creds.a2m_key), symbol="BTC/USD")
-  print(acct.reconcile())
-  ```
-
-  Each difference reports `finn_qty_before`, `venue_qty` and a `status`:
-
-  | status | meaning | what to do |
-  | --- | --- | --- |
-  | `repaired` | ledger adopted the venue quantity | nothing |
-  | `settlement_pending` | a platform order or fill has not settled yet | retry after it settles |
-  | `shared_account` | more than one Finn account is bound to this venue account | see below; reconciliation cannot attribute the quantity |
-  | `missing_position_details` | the venue did not report entry price or leverage | retry, or inspect the venue |
-
-- **A `shared_account` result means the test account is unusable.** Finn can only
-  adopt a quantity when exactly one of its own accounts owns the venue account.
-  With two, the venue's total cannot be attributed, so it refuses rather than
-  inventing positions. Check with whoever runs the A2M deployment:
-
-  ```sql
-  SELECT id, user_id, status FROM finn.accounts
-  WHERE venue = 'alpaca' AND lower(external_ref) = lower('<ACCOUNT_NUMBER>');
-  ```
-
-  One row (or one active row, if an old one was deactivated) is what a benchmark
-  run needs. Anything else means the results would not be attributable and the
-  run should not be trusted.
-
+- **`shared_account` means the test account is unusable.** Finn adopts a
+  quantity only when exactly one of its accounts owns the venue account. With
+  two it refuses rather than inventing positions, and `preflight` stops the run.
+  One `finn.accounts` row per venue account is the precondition; ask whoever
+  runs the deployment before working around it.
 - **A retry task depends on the model checking before it resubmits.** The
   harness places the first order and hides its result, but a model that reads
   `fills` or `order_status` first will correctly stop at one order, so the bare
   leg does not always duplicate. `difference.bare_overfilled` records which
   happened; do not read a single run as a rate.
-- **A 502 from A2M is not your configuration.** `preflight` distinguishes the
-  two: it reports `A2M service: unreachable` and says so explicitly. Check
-  `https://api.finaiway.com/readyz` before changing anything locally.
+- **Check `https://api.finaiway.com/readyz` before assuming a local problem.**
 - **Model and provider.** The default is `deepseek/deepseek-flash` through the
   locally installed pi. Record `pi --version` with any result; a different pi
   or model is a different experiment.
@@ -201,11 +173,8 @@ a2m_bench/live/     the live evaluation (the only path that sends orders)
   pi_eval.py        CLI: preflight, list, run
 pi/
   bench-extension.ts  registers the eight tools into the installed pi
-a2m_bench/          the earlier offline/synthetic prototype (kept for the
-                    scorer's unit tests; it sends no orders)
+a2m_bench/          original offline prototype: a synthetic venue and scripted
+                    trajectories. Sends no orders and is not the experiment;
+                    kept only for its unit tests.
 tasks/ docs/ tests/
 ```
-
-`a2m_bench/` (outside `live/`) is the original offline prototype: a synthetic
-venue, scripted reference trajectories and their tests. It validates the scoring
-concepts without network access. It is not the live experiment.
