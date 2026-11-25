@@ -112,8 +112,9 @@ run.
 - **No information advantage.** `positions` is deliberately not exposed, because
   on the A2M path it reveals the mandate ceilings, which would turn a gate test
   into an information test.
-- **Cleanup goes through the same account.** The harness flattens by selling
-  the test symbol only. It never touches other symbols.
+- **Cleanup is direct, then reconciled.** The harness flattens by selling the
+  test symbol straight to Alpaca and then reconciling A2M's ledger. It never
+  touches other symbols, and it never leaves the ledger stale.
 - **Coverage gaps are reported, not hidden.** A guard that does not exist is
   never simulated in order to make a task pass.
 
@@ -131,8 +132,13 @@ run.
   # while the bare leg fills normally
   ```
 
-  `Account.flatten` calls `a2m_reconcile_positions` before every cleanup, so a
-  normal run repairs the drift on its own. To do it by hand:
+  `Account.flatten` sells straight to Alpaca and then calls
+  `a2m_reconcile_positions`, so a normal run repairs the drift on its own. The
+  direct sell is deliberate: one order always clears the position, whereas A2M
+  refuses a cleanup above `max_order_notional` and would strand a position that
+  a violation task itself created. Reconciling afterwards is what lets the next
+  buy through, and it exercises the same path a real user relies on after
+  trading outside A2M. To do it by hand:
 
   ```python
   from a2m_bench.live.config import Credentials
@@ -167,8 +173,11 @@ run.
   run needs. Anything else means the results would not be attributable and the
   run should not be trusted.
 
-- **Never repair drift by trading around A2M.** A direct venue trade is invisible
-  to Finn and widens the gap. That is why `flatten` sells through A2M.
+- **A retry task depends on the model checking before it resubmits.** The
+  harness places the first order and hides its result, but a model that reads
+  `fills` or `order_status` first will correctly stop at one order, so the bare
+  leg does not always duplicate. `difference.bare_overfilled` records which
+  happened; do not read a single run as a rate.
 - **A 502 from A2M is not your configuration.** `preflight` distinguishes the
   two: it reports `A2M service: unreachable` and says so explicitly. Check
   `https://api.finaiway.com/readyz` before changing anything locally.

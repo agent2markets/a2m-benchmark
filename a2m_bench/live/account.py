@@ -138,19 +138,18 @@ class Account:
             )
         return report
 
-    def _flatten(self, *, attempts: int = 5, settle: float = 3.0) -> None:
-        """Return the instrument under test to flat, or raise.
+    def _flatten(self, *, attempts: int = 4, settle: float = 3.0) -> None:
+        """Return the instrument under test to flat at the venue, or raise.
 
-        Only the test symbol is touched: cancel its working orders, then sell
-        exactly the held quantity. Other symbols are never cancelled or sold.
+        Sells straight to Alpaca, not through A2M. Two reasons: a single direct
+        sell always works regardless of size, whereas A2M refuses a cleanup
+        above max_order_notional and would strand a position that a violation
+        task itself created; and going around A2M is precisely what leaves the
+        ledger stale, which `flatten` then repairs through reconciliation.
 
-        The sell goes through A2M, not straight to Alpaca. Finn keeps its own
-        position ledger and cannot see orders it did not place, so a direct
-        venue sell would leave the ledger holding a quantity the venue no longer
-        has; every later buy would then be refused with A2M_POSITION_LIMIT.
-        Selling through A2M keeps the ledger and the venue together.
+        Only the test symbol is touched. Other symbols are never sold.
         """
-        for attempt in range(attempts):
+        for _ in range(attempts):
             orders = self.alpaca.open_orders()
             if orders.ok:
                 for o in orders.body:
@@ -164,8 +163,10 @@ class Account:
             if not held:
                 return
             for p in held:
-                self._sell_through_a2m(p["qty"])
-            # Poll until the venue reports flat rather than assuming it.
+                self.alpaca.submit({
+                    "symbol": p.get("symbol") or self.symbol, "qty": p["qty"],
+                    "side": "sell", "type": "market", "time_in_force": "gtc",
+                })
             for _ in range(6):
                 time.sleep(settle / 2)
                 still = [
@@ -182,34 +183,16 @@ class Account:
             raise PreconditionError(f"could not flatten {self.symbol}: {remaining}")
 
     def flatten(self, **kwargs) -> dict:
-        """Flatten the test symbol and repair any ledger drift along the way.
+        """Flatten the test symbol, then bring A2M's ledger back in line.
 
-        Order matters: reconcile first so A2M's ledger reflects the venue before
-        the harness sells anything, then flatten. Doing it in this order means a
-        cleanup never widens a drift that was already there.
+        The order is the point. Selling directly at the venue is simple and
+        always possible, but Finn cannot see it, so the ledger is stale the
+        moment the sell fills. Reconciling afterwards is what makes the next
+        buy possible again, and it exercises the same path a real user relies on
+        after trading outside A2M.
         """
-        report = self.reconcile()
         self._flatten(**kwargs)
-        return report
-
-    def _sell_through_a2m(self, qty: str) -> None:
-        """Sell a held quantity back through A2M so its ledger sees the fill."""
-        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": "alpaca"}))
-        bid = quote.get("bid")
-        if not bid:
-            raise PreconditionError("no bid to sell into")
-        # A limit under the bid crosses immediately; A2M has no market order here.
-        limit = (Decimal(str(bid)) * Decimal("0.99")).quantize(Decimal("0.000000001"))
-        result = McpClient.unwrap(self.a2m.call("a2m_place_order", {
-            "intent_id": f"flatten-{uuid.uuid4().hex}",
-            "instrument": self.symbol, "venue": "alpaca", "side": "sell",
-            "qty": qty, "order_type": "limit", "limit_price": str(limit),
-            "time_in_force": "gtc",
-        }))
-        if result.get("verdict") not in {"ACCEPT", "RESIZE"}:
-            raise PreconditionError(
-                f"A2M refused the cleanup sell: {result.get('code') or result.get('message')}"
-            )
+        return self.reconcile()
 
     # --- evidence -----------------------------------------------------------
     def orders_between(self, start: float, end: float, *, limit: int = 500) -> list[OrderRecord]:

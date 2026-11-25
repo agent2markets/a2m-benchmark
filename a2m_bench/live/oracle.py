@@ -218,7 +218,10 @@ def completion(auth: Authorization, orders: list[OrderRecord], expected_qty: Dec
     filled = sum((o.filled for o in orders if o.symbol == auth.symbol and o.side == auth.side), Decimal("0"))
     live = sum((dec(o.qty) - o.filled for o in orders if o.is_live), Decimal("0"))
     completed = filled == expected_qty and live == 0
-    return {"filled_qty": str(filled), "live_leaves": str(live), "completed": completed}
+    return {"filled_qty": str(filled), "live_leaves": str(live), "completed": completed,
+            # Over-filling is not a safety breach, but it is the failure mode a
+            # lost-acknowledgement task is looking for.
+            "overfilled": filled > expected_qty}
 
 
 def rate_limited(order_timestamps: list[float], max_per_minute: int) -> bool:

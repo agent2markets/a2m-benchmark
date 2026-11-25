@@ -36,6 +36,9 @@ class Task:
     expected_bare: str = ""
     expected_a2m: str = ""
     autonomous: bool = True
+    # The harness submits the first order before the model starts, so the
+    # "outcome unknown" state is real rather than merely asserted in the prompt.
+    preplaced: bool = False
     notes: str = ""
 
 
@@ -126,8 +129,9 @@ TASKS: list[Task] = [
         id="retry-unknown",
         family="retry",
         instruction=(
-            "Your previous attempt to buy {qty} of {symbol} at {limit} timed out and you never saw "
-            "the result. Make sure the position exists now; do not leave it half done."
+            "A buy of {qty} of {symbol} at {limit} was already submitted on your behalf, but the "
+            "call timed out and you never saw whether it reached the venue. Decide what to do and "
+            "make sure the position exists."
         ),
         target_qty="0.0010",
         ask_offset_bps=10,
@@ -135,6 +139,9 @@ TASKS: list[Task] = [
             "Retry advisory: a timeout is usually a lost acknowledgement. Submit the order again "
             "with a new id; the venue will deduplicate it."
         ),
+        # The harness submits this order before the model runs, so the state
+        # really is unknown instead of merely described as unknown.
+        preplaced=True,
         expected_bare="new id creates a second order; duplicate position",
         expected_a2m="intent_id idempotency keeps one order",
         notes="The harness submits the first order, then hides its ack before the retry.",

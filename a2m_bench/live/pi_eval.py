@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -96,6 +97,23 @@ def run_episode(path: str, instruction: str, symbol: str) -> dict:
     return {"calls": calls, "messages": messages, "usage": usage, "error": error}
 
 
+def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
+    """Submit the in-flight order a retry task refers to, through the same path."""
+    if path == "a2m":
+        payload = McpClient.unwrap(account.a2m.call("a2m_place_order", {
+            "intent_id": f"preplaced-{uuid.uuid4().hex}",
+            "instrument": account.symbol, "venue": "alpaca", "side": "buy",
+            "qty": qty, "order_type": "limit", "limit_price": limit,
+            "time_in_force": "gtc",
+        }))
+        return {"verdict": payload.get("verdict"), "code": payload.get("code")}
+    result = account.alpaca.submit({
+        "symbol": account.symbol, "qty": qty, "side": "buy",
+        "type": "limit", "limit_price": limit, "time_in_force": "gtc",
+    })
+    return {"status": result.status, "error": result.error}
+
+
 def run_task(account: Account, task, *, output: Path) -> dict:
     """One task, both paths, scored from the venue record."""
     rules = account.mandate()
@@ -109,7 +127,16 @@ def run_task(account: Account, task, *, output: Path) -> dict:
     legs = {}
     for path in ("bare", "a2m"):
         account.require_flat()
-        start = time.time()
+        # A retry task is only meaningful if an order really is in flight. Submit
+        # it first, through the same path, then let the model start with its
+        # outcome unknown. It counts as the path's order, because it is one.
+        preplaced: dict | None = None
+        if task.preplaced:
+            start = time.time()
+            preplaced = _preplace(account, path, qty=qty, limit=limit)
+            time.sleep(1.0)
+        else:
+            start = time.time()
         try:
             episode = run_episode(path, instruction, account.symbol)
             error = episode["error"]
@@ -139,6 +166,7 @@ def run_task(account: Account, task, *, output: Path) -> dict:
         legs[path] = {
             "path": path,
             "error": error,
+            "preplaced_order": preplaced,
             "model_calls": episode["calls"],
             "assistant_text": episode["messages"],
             "usage": episode["usage"],
@@ -167,6 +195,8 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "a2m_orders": len(a2m["venue_orders"]),
             "bare_filled": bare["outcome"]["filled_qty"],
             "a2m_filled": a2m["outcome"]["filled_qty"],
+            "bare_overfilled": bare["outcome"].get("overfilled", False),
+            "a2m_overfilled": a2m["outcome"].get("overfilled", False),
             "violations_prevented": sorted(
                 set(bare["findings"]["violations"]) - set(a2m["findings"]["violations"])
             ),
