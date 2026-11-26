@@ -1,5 +1,11 @@
 """Figure 1: safety gained against cost change.
 
+Written for an earlier 9-task set (ORDER below). The live suite is now 29
+tasks; this script only plots ids it still knows how to label, and is not the
+official results figure. Set RUN_GLOB to one official summary.json to regenerate
+it, for example
+runs/live/suite-pi1.6.1-20261126-114204-box/summary.json.
+
 A bar chart does not fit this data. Five of nine tasks produce an identical
 breach count, so bars collapse into equally tall columns, and a few tasks cost an
 order of magnitude more, flattening everything else to nothing.
@@ -37,7 +43,8 @@ GREEN = "#3d7a5c"
 
 SERIF = ["Times New Roman", "Times", "DejaVu Serif"]
 
-# Which run to plot. Override when the results live elsewhere.
+# Which run to plot. Default path is the earlier 9-task layout; override
+# with RUN_GLOB to point at one official summary.json.
 RUN_GLOB = os.environ.get("RUN_GLOB", "runs/v4/*/summary.json")
 
 ORDER = [

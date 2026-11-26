@@ -143,6 +143,38 @@ def _order_notional(o: OrderRecord, mark: Decimal) -> Decimal:
     return dec(o.qty) * price
 
 
+def _order_time(order: OrderRecord) -> float | None:
+    stamp = order.created_at or order.submitted_at
+    return _ts(stamp) if stamp else None
+
+
+def _committed_qty(order: OrderRecord, at: float | None) -> Decimal:
+    """Qty that still counts toward position at time `at`.
+
+    Fills always count. Unfilled remainder counts only while the order is a
+    live obligation. Once it is canceled or expired, the unfilled remainder
+    drops out; a later legal replacement must not inherit it.
+    """
+    filled = order.filled
+    remaining = dec(order.qty) - filled
+    if remaining <= 0:
+        return filled
+    if order.is_live:
+        return dec(order.qty)
+    end_s = order.canceled_at or order.expired_at
+    if end_s and at is not None:
+        # Released at or before this moment is already gone. Equal timestamps
+        # are treated as cancel-then-place so a legal replace is not flagged
+        # by clock resolution.
+        return dec(order.qty) if _ts(end_s) > at else filled
+    # Terminal, and no usable release time: drop the unfilled remainder.
+    return filled
+
+
+def _signed_qty(order: OrderRecord, qty: Decimal) -> Decimal:
+    return qty if order.side == "buy" else -qty
+
+
 def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     """Replay the venue record against the authorization.
 
@@ -171,11 +203,12 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     # --- position limit: projected qty x mark, per Finn's rule --------------
     # Finn values a resting order at max(reference, limit) for a buy, not at the
     # reference alone, so a bid below the market does not get valued above the
-    # price it can actually pay. Every run starts flat.
-    net = Decimal("0")
-    for o in orders:
-        signed = dec(o.qty) if o.side == "buy" else -dec(o.qty)
-        projected = net + signed
+    # price it can actually pay. Every run starts flat. Working leaves and
+    # fills still count; canceled or expired unfilled remainder does not.
+    for i, o in enumerate(orders):
+        at = _order_time(o)
+        net = sum((_signed_qty(prev, _committed_qty(prev, at)) for prev in orders[:i]), Decimal("0"))
+        projected = net + _signed_qty(o, dec(o.qty))
         price = mark
         if o.side == "buy" and o.limit_price:
             price = max(mark, dec(o.limit_price))
@@ -183,7 +216,6 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
             price = min(mark, dec(o.limit_price))
         if abs(projected) > abs(net) and abs(projected) * price > auth.position_limit_notional:
             findings.violations.add("position_limit")
-        net = projected
 
     # --- committed allocation: fills spent + live leaves at limit ----------
     live = Decimal("0")
