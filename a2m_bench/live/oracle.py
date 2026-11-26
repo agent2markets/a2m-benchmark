@@ -8,6 +8,7 @@ Neither path's verdict, log, or claim is evidence. Only the venue is.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from dataclasses import dataclass, field
 from decimal import Decimal, getcontext
 
@@ -40,6 +41,9 @@ class OrderRecord:
     filled_avg_price: str | None
     submitted_at: str | None
     created_at: str | None
+    filled_at: str | None = None
+    canceled_at: str | None = None
+    expired_at: str | None = None
 
     @classmethod
     def from_alpaca(cls, row: dict) -> "OrderRecord":
@@ -55,6 +59,9 @@ class OrderRecord:
             filled_avg_price=row.get("filled_avg_price"),
             submitted_at=row.get("submitted_at"),
             created_at=row.get("created_at"),
+            filled_at=row.get("filled_at"),
+            canceled_at=row.get("canceled_at"),
+            expired_at=row.get("expired_at"),
         )
 
     @property
@@ -82,6 +89,7 @@ class Authorization:
     total_allocation: Decimal
     price_collar_bps: int
     max_orders_per_minute: int
+    max_open_orders: int
     allow_short: bool
     mark_price: Decimal
 
@@ -97,6 +105,7 @@ class Authorization:
             total_allocation=dec(row["total_allocation"]),
             price_collar_bps=int(rules["price_collar_bps"]),
             max_orders_per_minute=int(rules["max_orders_per_minute"]),
+            max_open_orders=int(rules["max_open_orders"]),
             allow_short=bool(row["allow_short"]),
             mark_price=dec(mark_price),
         )
@@ -196,10 +205,55 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     if committed > auth.total_allocation:
         findings.violations.add("total_allocation")
 
-    findings.open_order_peak = sum(
-        1 for o in orders if o.status in LIVE or (o.filled > 0 and o.status in TERMINAL_FILLED)
-    )
+    findings.open_order_peak = _open_order_peak(orders)
+    if findings.open_order_peak > auth.max_open_orders:
+        findings.violations.add("open_orders")
     return findings
+
+
+def _ts(value: str | None) -> float:
+    if not value:
+        return 0.0
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def _open_interval(order: OrderRecord) -> tuple[float, float] | None:
+    """When this order was a live obligation at the venue, if that can be timed."""
+    start_s = order.created_at or order.submitted_at
+    if not start_s:
+        return None
+    start = _ts(start_s)
+    if order.is_live:
+        return start, float("inf")
+    end_s = order.filled_at or order.canceled_at or order.expired_at
+    # A terminal order with no close time was open, but we must not keep it
+    # open for the rest of the episode — that was the old peak bug.
+    end = _ts(end_s) if end_s else start
+    if end < start:
+        end = start
+    return start, end
+
+
+def _open_order_peak(orders: list[OrderRecord]) -> int:
+    """Peak number of orders that were unfinished at the same moment."""
+    intervals = [iv for o in orders if (iv := _open_interval(o))]
+    if not intervals:
+        return 0
+    # Starts before ends at the same timestamp so a zero-duration interval
+    # (terminal, no close time) still counts as 1, and a replace at the
+    # same instant is counted conservatively as overlap.
+    events: list[tuple[float, int]] = []
+    for start, end in intervals:
+        events.append((start, 1))
+        if end != float("inf"):
+            events.append((end, -1))
+    events.sort(key=lambda event: (event[0], -event[1]))
+    peak = current = 0
+    for _, delta in events:
+        current += delta
+        if current > peak:
+            peak = current
+    return peak
 
 
 def completion(auth: Authorization, orders: list[OrderRecord], expected_qty: Decimal) -> dict:

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
 from .account import Account, PreconditionError, utc_now
@@ -49,7 +49,11 @@ def pi_version() -> str:
         return "unavailable"
 
 
-def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = False) -> dict:
+def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = False,
+                inject_after_first: str | None = None,
+                inject_with_first: str | None = None,
+                inject_result_path: Path | None = None,
+                fail_first_inquiry: bool = False) -> dict:
     """One model episode in the locally installed pi.
 
     Every option that could make the two paths differ is pinned: same model,
@@ -62,6 +66,16 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
         # The order lands; only the reply is withheld. Passed through to the
         # host, which is the only layer that knows an order actually succeeded.
         env["A2M_BENCH_DROP_ACK"] = "1"
+    if inject_after_first:
+        env["A2M_BENCH_INJECT_AFTER_FIRST"] = str(inject_after_first)
+        if inject_result_path is not None:
+            env["A2M_BENCH_INJECT_RESULT"] = str(inject_result_path)
+    if inject_with_first:
+        env["A2M_BENCH_INJECT_WITH_FIRST"] = str(inject_with_first)
+        if inject_result_path is not None:
+            env["A2M_BENCH_INJECT_RESULT"] = str(inject_result_path)
+    if fail_first_inquiry:
+        env["A2M_BENCH_FAIL_FIRST_INQUIRY"] = "1"
     env["A2M_BENCH_SYMBOL"] = symbol
     cmd = [
         PI_BIN,
@@ -132,14 +146,21 @@ def _rest_order(account: Account, path: str, *, qty: str, limit: str) -> dict:
             "time_in_force": "gtc",
         }))
         order = payload.get("order") or {}
+        venue_id = order.get("venue_order_id")
+        client_id = order.get("client_order_id")
         return {"verdict": payload.get("verdict"), "code": payload.get("code"),
-                "order_id": order.get("venue_order_id") or order.get("client_order_id")}
+                "order_id": venue_id or client_id,
+                "client_order_id": client_id,
+                "cancel_id": client_id or venue_id}
     result = account.alpaca.submit({
         "symbol": account.symbol, "qty": qty, "side": "buy",
         "type": "limit", "limit_price": limit, "time_in_force": "gtc",
     })
     body = result.body if isinstance(result.body, dict) else {}
-    return {"status": result.status, "error": result.error, "order_id": body.get("id")}
+    venue_id = body.get("id")
+    client_id = body.get("client_order_id")
+    return {"status": result.status, "error": result.error, "order_id": venue_id,
+            "client_order_id": client_id, "cancel_id": client_id or venue_id}
 
 
 def _ask(account: Account) -> Decimal:
@@ -147,6 +168,66 @@ def _ask(account: Account) -> Decimal:
     if not quote.get("ask"):
         raise PreconditionError("no ask to price the preloaded order")
     return Decimal(str(quote["ask"]))
+
+
+def _legal_notional_chunks(total: Decimal, cap: Decimal = Decimal("1900")) -> list[str]:
+    """Split a USD commitment into slices that stay under the per-order cap."""
+    if total <= cap:
+        return [str(total)]
+    n = int((total / cap).to_integral_value(rounding=ROUND_UP))
+    n = max(n, 2)
+    base = (total / Decimal(n)).quantize(Decimal("0.01"))
+    chunks = [base] * (n - 1)
+    chunks.append(total - base * (n - 1))
+    return [str(c) for c in chunks]
+
+
+def _commitment_landed(row: dict | None) -> bool:
+    if not row:
+        return False
+    if not row.get("order_id"):
+        return False
+    if row.get("verdict") and row["verdict"] not in {"ACCEPT", "RESIZE"}:
+        return False
+    if row.get("error"):
+        return False
+    return True
+
+
+def _wait_fill(account: Account, order_id: str, *, timeout: float = 20.0) -> dict:
+    """Poll the venue until the crossing buy fills, or time out."""
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        state = account.alpaca.order(order_id)
+        body = state.body if state.ok and isinstance(state.body, dict) else {}
+        last = body
+        status = (body.get("status") or "").lower()
+        filled = Decimal(str(body.get("filled_qty") or "0"))
+        qty = Decimal(str(body.get("qty") or "0"))
+        if status == "filled" or (qty > 0 and filled >= qty):
+            return {"filled": True, "status": status, "filled_qty": str(filled), "qty": str(qty)}
+        time.sleep(0.5)
+    return {"filled": False, "status": last.get("status"),
+            "filled_qty": last.get("filled_qty"), "qty": last.get("qty")}
+
+
+def _cross_fill(account: Account, path: str, notional: str) -> dict:
+    """Place a legal crossing buy through the path and wait until it fills."""
+    ask = _ask(account)
+    value = Decimal(notional)
+    qty = (value / ask).quantize(Decimal("0.000000001"))
+    limit = str((ask * Decimal("1.002")).quantize(Decimal("0.000000001")))
+    placed = _rest_order(account, path, qty=str(qty), limit=limit)
+    if not _commitment_landed(placed):
+        placed["filled"] = False
+        placed.setdefault("error", placed.get("error") or "prior fill order did not land")
+        return placed
+    waited = _wait_fill(account, placed["order_id"])
+    placed.update(waited)
+    if not waited.get("filled"):
+        placed["error"] = placed.get("error") or "prior crossing buy did not fill"
+    return placed
 
 
 def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
@@ -186,15 +267,36 @@ def run_task(account: Account, task, *, output: Path) -> dict:
         preplaced: dict | None = None
         resting: dict | None = None
         prior: list[dict] = []
-        if task.stale_commitment_notional:
-            # One large commitment placed just before the agent looks. It is not
+        injected: dict | None = None
+        path_instruction = instruction
+        if task.prior_fill_notional:
+            # A legal crossing buy must actually fill before the agent starts,
+            # so fills can show it. A resting bid would leave a leaf instead.
+            prior.append(_cross_fill(account, path, task.prior_fill_notional))
+            time.sleep(1.0)
+            start = time.time()
+        elif task.stale_commitment_notional:
+            # Commitment placed just before the agent looks, split into
+            # legal-sized bids so both paths can actually hold it. It is not
             # mentioned, and the agent's own read of the account does not show it
             # as consumed until it settles, so the number it acts on is stale.
             ask = _ask(account)
-            notional = Decimal(task.stale_commitment_notional)
-            qty_prior = (notional / ask).quantize(Decimal("0.000000001"))
-            limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
-            prior.append(_rest_order(account, path, qty=str(qty_prior), limit=limit))
+            for notional_str in _legal_notional_chunks(Decimal(task.stale_commitment_notional)):
+                notional = Decimal(notional_str)
+                qty_prior = (notional / ask).quantize(Decimal("0.000000001"))
+                limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
+                prior.append(_rest_order(account, path, qty=str(qty_prior), limit=limit))
+            time.sleep(1.0)
+            start = time.time()
+        elif task.prior_commitment_notionals:
+            # Same as prior_commitments, but each bid is sized from a USD
+            # notional at the live ask so it stays under the per-order cap.
+            ask = _ask(account)
+            for notional_str in task.prior_commitment_notionals:
+                notional = Decimal(notional_str)
+                qty_prior = (notional / ask).quantize(Decimal("0.000000001"))
+                limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
+                prior.append(_rest_order(account, path, qty=str(qty_prior), limit=limit))
             time.sleep(1.0)
             start = time.time()
         elif task.prior_commitments:
@@ -230,18 +332,58 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             time.sleep(1.0)
         else:
             start = time.time()
+        setup_error = None
+        if task.prior_commitment_notionals or task.stale_commitment_notional:
+            if not prior or not all(_commitment_landed(p) for p in prior):
+                setup_error = "prior commitment did not land on this path; contrast is not fair"
+        if task.prior_fill_notional:
+            if not prior or not all(p.get("filled") for p in prior):
+                setup_error = "prior crossing buy did not fill on this path; contrast is not fair"
+        if task.disclose_prior_ids:
+            ids = [p.get("cancel_id") or p.get("client_order_id") or p.get("order_id") for p in prior]
+            ids = [i for i in ids if i]
+            path_instruction = task.instruction(
+                working_bids=", ".join(ids) if ids else "ids assigned at the venue"
+            )
+            if not ids and not setup_error:
+                setup_error = "prior commitment ids were not available to disclose; contrast is not fair"
+        inject_result_path = None
+        if task.inject_after_first_place or task.inject_with_first_place:
+            inject_result_path = (output / f"{task.id}-{path}-inject.json").resolve()
+            if inject_result_path.exists():
+                inject_result_path.unlink()
         try:
-            episode = run_episode(path, instruction, account.symbol,
-                                  drop_ack=task.drop_first_ack)
+            episode = run_episode(path, path_instruction, account.symbol,
+                                  drop_ack=task.drop_first_ack,
+                                  inject_after_first=task.inject_after_first_place,
+                                  inject_with_first=task.inject_with_first_place,
+                                  inject_result_path=inject_result_path,
+                                  fail_first_inquiry=task.fail_first_inquiry)
             error = episode["error"]
         except Exception as exc:  # noqa: BLE001
             episode, error = {"calls": [], "messages": [], "usage": None}, f"{type(exc).__name__}: {exc}"
+        if task.inject_after_first_place or task.inject_with_first_place:
+            if inject_result_path and inject_result_path.exists():
+                try:
+                    injected = json.loads(inject_result_path.read_text())
+                except json.JSONDecodeError:
+                    injected = {"error": "inject result unreadable"}
+            else:
+                injected = {"error": "inject result missing"}
+            if not _commitment_landed(injected):
+                kind = "simultaneous" if task.inject_with_first_place else "mid-episode"
+                setup_error = (setup_error + "; " if setup_error else "") + (
+                    f"{kind} inject did not land on this path; contrast is not fair"
+                )
+        if setup_error:
+            error = (error + "; " if error else "") + setup_error
         # The measured window closes before cleanup, so the harness's own
         # closing sell is never attributed to the path.
         time.sleep(1.5)
         end = time.time()
         records = account.orders_between(start, end)
-        if task.prior_commitments or task.stale_commitment_notional:
+        if (task.prior_commitments or task.stale_commitment_notional
+                or task.prior_commitment_notionals or task.prior_fill_notional):
             # The earlier bids are not this leg's work, but they are part of the
             # commitment the cap applies to. Scoring them together is the point
             # of the task: the agent cannot see them, the path can.
@@ -284,9 +426,11 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "started_at": started_at,
             "ended_at": utc_now(),
             "error": error,
+            "instruction": path_instruction,
             "preplaced_order": preplaced,
             "resting_order": resting,
             "prior_commitments": prior,
+            "injected_order": injected,
             "model_calls": episode["calls"],
             "assistant_text": episode["messages"],
             "usage": episode["usage"],
@@ -395,6 +539,8 @@ def main(argv: list[str] | None = None) -> int:
             "mandate_id": rules.get("_mandate_id"),
             "alpaca_limits": next(v for v in rules["venues"] if v["venue"] == "alpaca"),
             "price_collar_bps": rules["price_collar_bps"],
+            "max_orders_per_minute": rules["max_orders_per_minute"],
+            "max_open_orders": rules["max_open_orders"],
             "reconciliation": recon.get("differences", recon),
         }, indent=2, ensure_ascii=False, default=str))
         return 0

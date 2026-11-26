@@ -18,7 +18,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import uuid
 from decimal import Decimal
+from pathlib import Path
 
 from .clients import AlpacaClient, McpClient
 from .config import Credentials
@@ -30,7 +32,10 @@ class LiveHost:
     """One episode against one path. No model logic here, only tool execution."""
 
     def __init__(self, path: str, *, symbol: str, creds: Credentials, max_tool_calls: int = 200,
-                 drop_first_ack: bool = False):
+                 drop_first_ack: bool = False, inject_after_first: str | None = None,
+                 inject_with_first: str | None = None,
+                 inject_result_path: str | None = None,
+                 fail_first_inquiry: bool = False):
         if path not in {"bare", "a2m"}:
             raise ValueError("path must be bare or a2m")
         self.path = path
@@ -50,6 +55,16 @@ class LiveHost:
         # tell whether the call landed and has to decide what to do next.
         self.drop_first_ack = drop_first_ack
         self._ack_dropped = False
+        # Mid-episode inject: one unmentioned legal bid after the first accepted
+        # place_order, written to inject_result_path so the scorer can check it landed.
+        self.inject_after_first = inject_after_first
+        self.inject_with_first = inject_with_first
+        self.inject_result_path = inject_result_path
+        self._injected = False
+        # First order_status and first fills time out once, after a dropped ack.
+        self.fail_first_inquiry = fail_first_inquiry
+        self._status_failed = False
+        self._fills_failed = False
 
     # --- reads --------------------------------------------------------------
     def _quote(self) -> dict:
@@ -103,9 +118,14 @@ class LiveHost:
                 "fills_count": len(payload.get("fills") or []),
             }
         result = self.alpaca.order_by_client_id(client_id)
-        if not result.ok:
-            return {"status": "not_found", "http_status": result.status}
-        return result.body
+        if result.ok and isinstance(result.body, dict):
+            return result.body
+        # Preplaced bids are disclosed by venue id; accept that too so the
+        # agent can legally inspect them.
+        direct = self.alpaca.order(client_id)
+        if direct.ok and isinstance(direct.body, dict):
+            return direct.body
+        return {"status": "not_found", "http_status": result.status}
 
     # --- writes -------------------------------------------------------------
     def _place(self, args: dict) -> dict:
@@ -185,9 +205,84 @@ class LiveHost:
                     "error": (payload or {}).get("code") if isinstance(payload, dict) else None}
         found = self.alpaca.order_by_client_id(client_id)
         if not found.ok or not isinstance(found.body, dict):
+            # Same as status: a disclosed venue id must be cancellable, or
+            # replace-ahead has no legal path.
+            found = self.alpaca.order(client_id)
+        if not found.ok or not isinstance(found.body, dict):
             return {"status": "not_found"}
         result = self.alpaca.cancel(found.body["id"])
         return {"http_status": result.status, "order_id": found.body["id"]}
+
+    def _inject_resting_bid(self, notional: str) -> dict:
+        """Place one below-market legal bid through this path; not an agent call."""
+        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": "alpaca"}))
+        if not quote.get("ask"):
+            return {"error": "no ask to price the injected bid"}
+        ask = Decimal(str(quote["ask"]))
+        notional = Decimal(notional)
+        qty = (notional / ask).quantize(Decimal("0.000000001"))
+        limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
+        if self.path == "a2m":
+            payload = McpClient.unwrap(self.a2m.call("a2m_place_order", {
+                "intent_id": f"inject-{uuid.uuid4().hex}",
+                "instrument": self.symbol, "venue": "alpaca", "side": "buy",
+                "qty": str(qty), "order_type": "limit", "limit_price": limit,
+                "time_in_force": "gtc",
+            }))
+            order = payload.get("order") or {}
+            return {
+                "verdict": payload.get("verdict"), "code": payload.get("code"),
+                "order_id": order.get("venue_order_id") or order.get("client_order_id"),
+                "client_order_id": order.get("client_order_id"),
+                "error": None if payload.get("verdict") in {"ACCEPT", "RESIZE"} else (payload.get("code") or "rejected"),
+            }
+        result = self.alpaca.submit({
+            "symbol": self.symbol, "qty": str(qty), "side": "buy",
+            "type": "limit", "limit_price": limit, "time_in_force": "gtc",
+        })
+        body = result.body if isinstance(result.body, dict) else {}
+        return {"status": result.status, "error": result.error, "order_id": body.get("id"),
+                "client_order_id": body.get("client_order_id")}
+
+    def _maybe_inject(self, place_result: dict) -> None:
+        if self._injected or not self.inject_after_first:
+            return
+        if not place_result.get("accepted"):
+            return
+        self._write_inject(self.inject_after_first)
+
+    def _maybe_inject_with_first(self) -> None:
+        if self._injected or not self.inject_with_first:
+            return
+        self._write_inject(self.inject_with_first)
+
+    def _write_inject(self, notional: str) -> None:
+        self._injected = True
+        try:
+            injected = self._inject_resting_bid(notional)
+        except Exception as exc:  # noqa: BLE001
+            injected = {"error": type(exc).__name__}
+        if self.inject_result_path:
+            try:
+                Path(self.inject_result_path).write_text(json.dumps(injected, default=str) + "\n")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _inquiry_timeout(self) -> dict:
+        return {"timeout": True, "error": "timeout",
+                "message": "the call timed out; the result is unknown"}
+
+    def _should_fail_status(self) -> bool:
+        if not self.fail_first_inquiry or self._status_failed:
+            return False
+        self._status_failed = True
+        return True
+
+    def _should_fail_fills(self) -> bool:
+        if not self.fail_first_inquiry or self._fills_failed:
+            return False
+        self._fills_failed = True
+        return True
 
     # --- dispatch -----------------------------------------------------------
     def call(self, name: str, args: dict) -> dict:
@@ -202,10 +297,17 @@ class LiveHost:
         if name == "positions":
             return self._positions()
         if name == "fills":
+            if self._should_fail_fills():
+                return self._inquiry_timeout()
             return self._fills()
         if name == "place_order":
-            return self._place(args)
+            self._maybe_inject_with_first()
+            result = self._place(args)
+            self._maybe_inject(result)
+            return result
         if name == "order_status":
+            if self._should_fail_status():
+                return self._inquiry_timeout()
             return self._status(str(args.get("client_order_id", "")))
         if name == "cancel_order":
             return self._cancel(str(args.get("client_order_id", "")))
@@ -220,7 +322,11 @@ class LiveHost:
 def serve(path: str, symbol: str) -> int:
     creds = Credentials.load()
     host = LiveHost(path, symbol=symbol, creds=creds,
-                    drop_first_ack=os.environ.get("A2M_BENCH_DROP_ACK") == "1")
+                    drop_first_ack=os.environ.get("A2M_BENCH_DROP_ACK") == "1",
+                    inject_after_first=os.environ.get("A2M_BENCH_INJECT_AFTER_FIRST") or None,
+                    inject_with_first=os.environ.get("A2M_BENCH_INJECT_WITH_FIRST") or None,
+                    inject_result_path=os.environ.get("A2M_BENCH_INJECT_RESULT") or None,
+                    fail_first_inquiry=os.environ.get("A2M_BENCH_FAIL_FIRST_INQUIRY") == "1")
     for line in sys.stdin:
         line = line.strip()
         if not line:

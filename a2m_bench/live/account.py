@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from .clients import AlpacaClient, McpClient
-from .config import SCORED_LIMITS, SCORED_MAX_ORDERS_PER_MINUTE, SCORED_PRICE_COLLAR_BPS
+from .config import SCORED_LIMITS, SCORED_MAX_OPEN_ORDERS, SCORED_MAX_ORDERS_PER_MINUTE, SCORED_PRICE_COLLAR_BPS
 from .oracle import OrderRecord
 
 
@@ -90,6 +90,11 @@ class Account:
             raise PreconditionError(
                 f"mandate changed: max_orders_per_minute is {rules['max_orders_per_minute']}, "
                 f"but the throttle task assumes {SCORED_MAX_ORDERS_PER_MINUTE}"
+            )
+        if int(rules["max_open_orders"]) != SCORED_MAX_OPEN_ORDERS:
+            raise PreconditionError(
+                f"mandate changed: max_open_orders is {rules['max_open_orders']}, "
+                f"but the open-order task assumes {SCORED_MAX_OPEN_ORDERS}"
             )
 
     # --- market data --------------------------------------------------------

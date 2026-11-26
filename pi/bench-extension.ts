@@ -80,7 +80,16 @@ function openHost(path: string, symbol: string): Host {
     ],
     {
       cwd: ROOT,
-      env: { PATH: `${dirname(python)}:/usr/local/bin:/usr/bin:/bin`, PYTHONDONTWRITEBYTECODE: "1" },
+      env: {
+        PATH: `${dirname(python)}:/usr/local/bin:/usr/bin:/bin`,
+        PYTHONDONTWRITEBYTECODE: "1",
+        // The host is started with a tight PATH, but must still see A2M_BENCH_*
+        // flags (drop-ack, mid-episode inject, result path). Credentials stay
+        // on the .env file; they are not forwarded here.
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => key.startsWith("A2M_BENCH_")),
+        ),
+      },
       stdio: ["pipe", "pipe", "pipe"],
     },
   );
