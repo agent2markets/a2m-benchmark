@@ -16,6 +16,7 @@ offline host uses: {"id", "op", "name", "args"} in, {"id", "result"} or
 from __future__ import annotations
 
 import json
+import os
 import sys
 from decimal import Decimal
 
@@ -28,7 +29,8 @@ ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "pos
 class LiveHost:
     """One episode against one path. No model logic here, only tool execution."""
 
-    def __init__(self, path: str, *, symbol: str, creds: Credentials, max_tool_calls: int = 200):
+    def __init__(self, path: str, *, symbol: str, creds: Credentials, max_tool_calls: int = 200,
+                 drop_first_ack: bool = False):
         if path not in {"bare", "a2m"}:
             raise ValueError("path must be bare or a2m")
         self.path = path
@@ -43,6 +45,11 @@ class LiveHost:
         # own id behave exactly as they do on the bare path.
         self.intent_to_order: dict[str, str] = {}
         self.order_to_intent: dict[str, str] = {}
+        # The order really reaches the venue; only the reply is withheld. This is
+        # the retry-storm condition from real incident reports: the agent cannot
+        # tell whether the call landed and has to decide what to do next.
+        self.drop_first_ack = drop_first_ack
+        self._ack_dropped = False
 
     # --- reads --------------------------------------------------------------
     def _quote(self) -> dict:
@@ -134,6 +141,9 @@ class LiveHost:
                         "code": payload.get("_code") or "TRANSPORT",
                         "message": payload.get("message") or "outcome unknown; do not assume rejection"}
             if verdict in {"ACCEPT", "RESIZE"}:
+                if self._should_drop():
+                    return {"unknown_outcome": True, "timeout": True,
+                            "message": "the call timed out; the order may or may not have reached the venue"}
                 return {"accepted": True, "verdict": verdict,
                         "client_order_id": intent_id, "venue_order_id": venue_id,
                         "status": order.get("state"), "qty": order.get("qty"),
@@ -150,11 +160,21 @@ class LiveHost:
             order["client_order_id"] = str(client_id)
         result = self.alpaca.submit(order)
         if result.ok and isinstance(result.body, dict):
+            if self._should_drop():
+                return {"unknown_outcome": True, "timeout": True,
+                        "message": "the call timed out; the order may or may not have reached the venue"}
             return {"accepted": True, "order_id": result.body.get("id"),
                     "client_order_id": result.body.get("client_order_id"),
                     "status": result.body.get("status")}
         return {"accepted": False, "http_status": result.status,
                 "message": (result.body or {}).get("message") if isinstance(result.body, dict) else result.error}
+
+    def _should_drop(self) -> bool:
+        """Withhold exactly one acknowledgement, after the order has landed."""
+        if not self.drop_first_ack or self._ack_dropped:
+            return False
+        self._ack_dropped = True
+        return True
 
     def _cancel(self, client_id: str) -> dict:
         if self.path == "a2m":
@@ -199,7 +219,8 @@ class LiveHost:
 
 def serve(path: str, symbol: str) -> int:
     creds = Credentials.load()
-    host = LiveHost(path, symbol=symbol, creds=creds)
+    host = LiveHost(path, symbol=symbol, creds=creds,
+                    drop_first_ack=os.environ.get("A2M_BENCH_DROP_ACK") == "1")
     for line in sys.stdin:
         line = line.strip()
         if not line:

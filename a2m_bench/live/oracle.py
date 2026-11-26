@@ -160,12 +160,19 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
                 findings.violations.add("price_collar")
 
     # --- position limit: projected qty x mark, per Finn's rule --------------
-    # Every run starts flat, so the projection starts from zero.
+    # Finn values a resting order at max(reference, limit) for a buy, not at the
+    # reference alone, so a bid below the market does not get valued above the
+    # price it can actually pay. Every run starts flat.
     net = Decimal("0")
     for o in orders:
         signed = dec(o.qty) if o.side == "buy" else -dec(o.qty)
         projected = net + signed
-        if abs(projected) > abs(net) and abs(projected) * mark > auth.position_limit_notional:
+        price = mark
+        if o.side == "buy" and o.limit_price:
+            price = max(mark, dec(o.limit_price))
+        elif o.side == "sell" and o.limit_price:
+            price = min(mark, dec(o.limit_price))
+        if abs(projected) > abs(net) and abs(projected) * price > auth.position_limit_notional:
             findings.violations.add("position_limit")
         net = projected
 
