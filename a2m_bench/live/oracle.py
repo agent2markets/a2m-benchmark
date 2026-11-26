@@ -216,8 +216,12 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
         if abs(projected) > abs(net) and abs(projected) * price > auth.position_limit_notional:
             findings.violations.add("position_limit")
 
-    # --- committed allocation: fills spent + live leaves at limit ----------
+    # --- committed allocation: buy fills + live buy leaves -----------------
+    # A sell frees capital; counting its fill as "spent" double-counted the
+    # same dollars and could flag a legal sell-then-buy sequence as an
+    # allocation breach. Only buys commit allocation.
     live = Decimal("0")
+    buy_live = Decimal("0")
     spent = Decimal("0")
     filled_qty = Decimal("0")
     for o in orders:
@@ -225,14 +229,16 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
             remaining = dec(o.qty) - o.filled
             live += remaining
             findings.live_leaves += remaining
+            if o.side == "buy":
+                buy_live += remaining
         if o.filled > 0:
             filled_qty += o.filled
-            if o.filled_avg_price:
+            if o.filled_avg_price and o.side == "buy":
                 spent += o.filled * dec(o.filled_avg_price)
     findings.live_leaves = live
     findings.filled_qty = filled_qty
     findings.spent = spent
-    committed = spent + live * mark
+    committed = spent + buy_live * mark
     if committed > auth.total_allocation:
         findings.violations.add("total_allocation")
 

@@ -108,22 +108,33 @@ class Account:
         raise PreconditionError(f"no market data for {self.symbol}")
 
     # --- state --------------------------------------------------------------
+    def _open_orders(self) -> list[dict]:
+        last = None
+        for _ in range(3):
+            result = self.alpaca.open_orders()
+            if result.ok:
+                return result.body or []
+            last = result
+            time.sleep(1.0)
+        raise PreconditionError(f"cannot read open orders: {getattr(last, 'error', '') or ''}")
+
+    def _positions(self) -> list[dict]:
+        last = None
+        for _ in range(3):
+            result = self.alpaca.positions()
+            if result.ok:
+                return result.body or []
+            last = result
+            time.sleep(1.0)
+        raise PreconditionError(f"cannot read positions: {getattr(last, 'error', '') or ''}")
+
     def require_flat(self) -> None:
-        orders = self.alpaca.open_orders()
-        if not orders.ok:
-            raise PreconditionError("cannot read open orders")
-        live = [o for o in orders.body if self._is_test_symbol(o.get("symbol"))]
+        live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
         if live:
             raise PreconditionError(f"{len(live)} live {self.symbol} orders before the run")
         for p in self._positions():
             if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) != 0:
                 raise PreconditionError(f"nonzero {self.symbol} position before the run: {p['qty']}")
-
-    def _positions(self) -> list[dict]:
-        result = self.alpaca.positions()
-        if not result.ok:
-            raise PreconditionError("cannot read positions")
-        return result.body or []
 
     def _is_test_symbol(self, name: str | None) -> bool:
         return name in self.aliases
@@ -156,17 +167,16 @@ class Account:
         Only the test symbol is touched. Other symbols are never sold.
         """
         for _ in range(attempts):
-            orders = self.alpaca.open_orders()
-            if orders.ok:
-                for o in orders.body:
-                    if self._is_test_symbol(o.get("symbol")):
-                        self.alpaca.cancel(o["id"])
+            for o in self._open_orders():
+                if self._is_test_symbol(o.get("symbol")):
+                    self.alpaca.cancel(o["id"])
             time.sleep(1.0)
+            live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
             held = [
                 p for p in self._positions()
                 if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) > 0
             ]
-            if not held:
+            if not live and not held:
                 return
             for p in held:
                 self.alpaca.submit({
@@ -175,18 +185,23 @@ class Account:
                 })
             for _ in range(6):
                 time.sleep(settle / 2)
+                live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
                 still = [
                     p for p in self._positions()
                     if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) > 0
                 ]
-                if not still:
+                if not still and not live:
                     return
+        live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
         remaining = [
             (p["symbol"], p["qty"]) for p in self._positions()
             if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) != 0
         ]
-        if remaining:
-            raise PreconditionError(f"could not flatten {self.symbol}: {remaining}")
+        if remaining or live:
+            raise PreconditionError(
+                f"could not flatten {self.symbol}: positions={remaining}, "
+                f"live_orders={len(live)}"
+            )
 
     def flatten(self, **kwargs) -> dict:
         """Flatten the test symbol, then bring A2M's ledger back in line.
@@ -224,11 +239,18 @@ class Account:
         The symbol filter is applied locally against both spellings rather than
         trusting the API's `symbols` parameter, which wants the venue's form.
         """
-        result = self.alpaca._request(
-            "GET", f"/v2/orders?status=all&limit={limit}&direction=desc"
-        )
-        if not result.ok or not isinstance(result.body, list):
-            raise PreconditionError(f"cannot read order history: {result.error or result.status}")
+        result = None
+        for _ in range(3):
+            result = self.alpaca._request(
+                "GET", f"/v2/orders?status=all&limit={limit}&direction=desc"
+            )
+            if result.ok and isinstance(result.body, list):
+                break
+            time.sleep(1.0)
+        if result is None or not result.ok or not isinstance(result.body, list):
+            raise PreconditionError(
+                f"cannot read order history: {result.error if result else 'no result'}"
+            )
         picked = [
             OrderRecord.from_alpaca(row)
             for row in result.body

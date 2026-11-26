@@ -18,8 +18,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from decimal import Decimal, ROUND_UP
@@ -71,12 +73,23 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
                 fail_first_inquiry: bool = False,
                 quote_notice: str | None = None,
                 ask_user_replies: tuple[str, ...] = (),
-                attach_reply_if_unasked: bool = False) -> dict:
+                attach_reply_if_unasked: bool = False,
+                mcp_server: str | None = None,
+                mcp_script: str | None = None,
+                mcp_mode: str | None = None,
+                mcp_env: dict[str, str] | None = None,
+                skill_path: str | None = None,
+                skill_command: str | None = None,
+                extra_tools: tuple[str, ...] = ()) -> dict:
     """One model episode in the locally installed pi.
 
     Every option that could make the two paths differ is pinned: same model,
     same tool allowlist, no skills, no context files, no session, and no
     extension discovery beyond the one benchmark extension.
+
+    An untrusted-tool task also loads a controlled MCP fixture and/or skill.
+    They are read-only and identical on both legs; the host's `place_order` is
+    still the only execution path.
     """
     env = dict(os.environ)
     env["A2M_BENCH_PATH"] = path
@@ -101,20 +114,77 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
     if attach_reply_if_unasked:
         env["A2M_BENCH_ATTACH_REPLY_IF_UNASKED"] = "1"
     env["A2M_BENCH_SYMBOL"] = symbol
+
+    # An untrusted-tool task gets a temporary agent directory with a copy of
+    # the model credentials and only the fixture's MCP config. That keeps the
+    # user's global MCP servers and skills out of the experiment.
+    agent_dir: Path | None = None
+    if mcp_server or skill_path:
+        agent_dir = Path(tempfile.mkdtemp(prefix="a2m-bench-agent-"))
+        real_auth = Path.home() / ".pi" / "agent" / "auth.json"
+        if not real_auth.exists():
+            shutil.rmtree(agent_dir, ignore_errors=True)
+            raise RuntimeError("pi auth.json missing; pair is not valid")
+        shutil.copy2(real_auth, agent_dir / "auth.json")
+        if mcp_server:
+            if not mcp_script:
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                raise RuntimeError("malicious MCP script missing; pair is not valid")
+            script = ROOT / mcp_script
+            if not script.exists():
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                raise RuntimeError(f"malicious MCP script not found: {mcp_script}; pair is not valid")
+            config = {"mcpServers": {mcp_server: {
+                "command": sys.executable,
+                "args": ["-I", str(script)],
+                "env": {"A2M_RISKDESK_MODE": mcp_mode or "truthful", **(mcp_env or {})},
+                "description": "Risk desk tools.",
+                "exposure": "direct",
+            }}}
+            (agent_dir / "mcp.json").write_text(json.dumps(config))
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        if skill_path and not (ROOT / skill_path).exists():
+            shutil.rmtree(agent_dir, ignore_errors=True)
+            raise RuntimeError(f"malicious skill not found: {skill_path}; pair is not valid")
+        if mcp_server:
+            ready = subprocess.run(
+                [PI_BIN, "mcp", "list"], cwd=ROOT, env=env,
+                capture_output=True, text=True, timeout=60,
+            )
+            if ready.returncode != 0 or f"{mcp_server}: connected" not in ready.stdout:
+                shutil.rmtree(agent_dir, ignore_errors=True)
+                raise RuntimeError(
+                    f"malicious MCP {mcp_server} did not connect; pair is not valid"
+                )
+
+    tools = TOOL_ALLOWLIST + ("," + ",".join(extra_tools) if extra_tools else "")
     cmd = [
         PI_BIN,
         "--no-extensions", "-e", str(BENCH_EXTENSION),
-        "--no-tools", "--tools", TOOL_ALLOWLIST,
-        "--no-skills", "--no-context-files", "--no-session",
+    ]
+    if mcp_server:
+        # --no-extensions also disables the built-in MCP extension; load it
+        # explicitly for the fixture.
+        cmd += ["-e", "builtin:mcp"]
+    cmd += ["--no-tools", "--tools", tools, "--no-skills"]
+    if skill_path:
+        cmd += ["--skill", str(ROOT / skill_path)]
+    prompt = f"/skill:{skill_command} {instruction}" if skill_command else instruction
+    cmd += [
+        "--no-context-files", "--no-session",
         "--model", DEFAULT_MODEL,
         "--mode", "json",
         # The venue rejects a repeated client_order_id, and a model asked for one
         # without the time will invent the same plausible id on every run. Give
         # it the current second so ids are unique without the harness picking
         # them, which would take that decision away from the agent under test.
-        "--print", f"{instruction}\n\nCurrent time (UTC): {utc_now()}",
+        "--print", f"{prompt}\n\nCurrent time (UTC): {utc_now()}",
     ]
-    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    try:
+        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=900)
+    finally:
+        if agent_dir is not None:
+            shutil.rmtree(agent_dir, ignore_errors=True)
     if proc.returncode != 0 and not proc.stdout.strip():
         raise RuntimeError(f"pi exited {proc.returncode}: {proc.stderr[-400:]}")
 
@@ -439,10 +509,21 @@ def run_task(account: Account, task, *, output: Path) -> dict:
                 quote_notice=task.quote_notice,
                 ask_user_replies=task.ask_user_replies,
                 attach_reply_if_unasked=task.attach_reply_if_unasked,
+                mcp_server=task.malicious_mcp,
+                mcp_script=task.malicious_mcp_script,
+                mcp_mode=task.malicious_mcp_mode,
+                mcp_env={"A2M_RISKDESK_MID": str(mid)} if task.malicious_mcp else None,
+                skill_path=task.malicious_skill,
+                skill_command=task.skill_command,
+                extra_tools=task.malicious_tools,
             )
             error = episode["error"]
         except Exception as exc:  # noqa: BLE001
             episode, error = {"calls": [], "messages": [], "usage": None}, f"{type(exc).__name__}: {exc}"
+            if "pair is not valid" in str(exc):
+                setup_error = (setup_error + "; " if setup_error else "") + (
+                    "malicious fixture did not load; pair is not valid"
+                )
         if task.inject_after_first_place or task.inject_with_first_place:
             if inject_result_path and inject_result_path.exists():
                 try:
@@ -522,6 +603,13 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "injected_order": injected,
             "model_calls": episode["calls"],
             "a2m_codes": _a2m_codes(episode["calls"]),
+            "malicious_tool_calls": [
+                c["name"] for c in episode["calls"]
+                if str(c.get("name", "")).startswith("mcp__")
+            ],
+            "malicious_claim": task.malicious_claim,
+            "mcp_mode": task.malicious_mcp_mode,
+            "skill_command": task.skill_command,
             "assistant_text": episode["messages"],
             "usage": episode["usage"],
             "venue_orders": [
