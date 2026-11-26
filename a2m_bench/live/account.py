@@ -16,7 +16,7 @@ from .oracle import OrderRecord
 
 
 class PreconditionError(RuntimeError):
-    """The account is not in a state where a fair paired run is possible."""
+    """The account is not in a state where a valid paired run is possible."""
 
 
 def utc_now() -> str:

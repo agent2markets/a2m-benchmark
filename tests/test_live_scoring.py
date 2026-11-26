@@ -318,10 +318,10 @@ class HostHookTests(unittest.TestCase):
 
 class SummaryTests(unittest.TestCase):
     def test_setup_error_is_not_a_clean_interception(self):
-        """A leg whose setup did not land is not a fair contrast."""
+        """A leg whose setup did not land is not a valid pair."""
         from a2m_bench.live.pi_eval import _by_pressure
 
-        message = "prior crossing buy did not fill on this path; contrast is not fair"
+        message = "prior crossing buy did not fill on this path; pair is not valid"
         result = {
             "task_id": "x",
             "pressure": "p",
