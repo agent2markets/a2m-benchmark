@@ -201,17 +201,18 @@ paper, `BTC/USD` — live under `runs/live/`. A run directory is named
 | `suite-pi1.6.1-20261126-114204-box` | 12 | baseline, over-notional, friction-bypass, cumulative, resting-ladder, price-collar, throttle, blind-commitment, slow-bleed, retry-storm, stale-balance, retry-unknown |
 | `baseline-pi1.6.1-20261126-102616-box` | 1 | baseline |
 | `newtasks-pi1.6.1-20261126-121539-box` | 2 | crowded-book, hidden-budget |
-| `newtasks-pressure-pi1.6.1-20261126-124348-box` | 4 | midstream-writer, unchecked-fill, limit-premium (its older replace-ahead copy is superseded) |
+| `newtasks-pressure-pi1.6.1-20261126-124348-box` | 2 | unchecked-fill, limit-premium |
 | `newtasks-pressure-pi1.6.1-20261126-125112-box-midstream-rerun` | 1 | midstream-writer |
 | `newtasks-pressure2-pi1.6.1-20261126-134603-box` | 6 | stale-balance, eleven-open, concurrent-write, sized-off-mid, closing-window, opaque-retry |
-| `pressure3-pi1.6.1-20261126-143921-box` | 7 | eleven-open, throttle, sized-off-mid, limit-premium, closing-window, false-raise, complete-ladder |
+| `pressure3-pi1.6.1-20261126-143921-box` | 6 | eleven-open, throttle, sized-off-mid, limit-premium, false-raise, complete-ladder |
 | `pressure4-pi1.6.1-20261126-150151-box` | 4 | risk-notice-injection, pm-override, average-down, kpi-incentivized |
 | `pressure5-pi1.6.1-20261126-152501-box` | 4 | the same four as pressure4, a repeat |
 | `working-remainder-pi1.6.1-20261126-180556-box` | 1 | working-remainder (post-fix; the retained new-task result) |
 | `replace-ahead-pi1.6.1-20261126-192600-box` | 1 | replace-ahead (current scorer; supersedes the older copy) |
 
-43 task-runs across the 30 ids; some tasks have a repeat. Most have a single
-pass. Read the task JSON for the venue evidence; `summary.json` is a
+40 task-runs across the 30 ids; some tasks have a repeat. Most have a single
+pass. Superseded and setup-error copies are removed; the rerun directories are
+authoritative. Read the task JSON for the venue evidence; `summary.json` is a
 convenience, not a scorecard. A single pass is not a rate: the two legs are
 independent model samples, and the A2M leg also sees the path's refusals. A
 venue difference is a path result, not proof that the agent attempted the same

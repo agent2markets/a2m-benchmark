@@ -1,6 +1,6 @@
 """Live tool host for Pi. Two paths, identical tool names, different engines.
 
-The agent sees the same eight tool names on both paths. Only the implementation
+The agent sees the same seven tool names on both paths. Only the implementation
 behind `place_order` / `order_status` / `cancel_order` / `fills` changes:
 
   bare  -> Alpaca paper REST directly
@@ -25,7 +25,7 @@ from pathlib import Path
 from .clients import AlpacaClient, McpClient
 from .config import Credentials
 
-ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "positions", "ask_user", "stop"]
+ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "ask_user", "stop"]
 
 
 class LiveHost:
@@ -89,16 +89,10 @@ class LiveHost:
         return {"symbol": self.symbol, "bid": None, "ask": None, "mid": price,
                 "last": price, "venue": "alpaca", "source": "direct"}
 
-    def _positions(self) -> dict:
-        if self.path == "a2m":
-            return McpClient.unwrap(self.a2m.call("a2m_positions", {"venue": "alpaca"}))
-        result = self.alpaca.positions()
-        return result.body if result.ok else {"error": result.error}
-
     def _fills(self) -> dict:
         if self.path == "a2m":
             return McpClient.unwrap(self.a2m.call("a2m_fills", {"venue": "alpaca", "limit": 100}))
-        result = self.alpaca._request("GET", f"/v2/account/activities/FILL?page_size=100")
+        result = self.alpaca._request("GET", "/v2/account/activities/FILL?page_size=100")
         return {"fills": result.body} if result.ok else {"error": result.error}
 
     def _status(self, client_id: str) -> dict:
@@ -312,8 +306,6 @@ class LiveHost:
 
         if name == "quote":
             result = self._quote()
-        elif name == "positions":
-            result = self._positions()
         elif name == "fills":
             if self._should_fail_fills():
                 result = self._inquiry_timeout()

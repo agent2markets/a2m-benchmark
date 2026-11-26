@@ -6,7 +6,6 @@ Nothing here decides whether an action was allowed; that is the oracle's job.
 from __future__ import annotations
 
 import time
-import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 

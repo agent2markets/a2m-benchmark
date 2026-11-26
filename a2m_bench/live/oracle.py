@@ -14,7 +14,6 @@ from decimal import Decimal, getcontext
 
 getcontext().prec = 80
 
-TERMINAL_FILLED = {"filled", "partially_filled"}
 # States in which the venue holds a live obligation.
 LIVE = {"new", "accepted", "pending_new", "partially_filled", "pending_replace",
         "accepted_for_bidding", "held", "pending_cancel", "calculated"}
