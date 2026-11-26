@@ -330,7 +330,7 @@ class SummaryTests(unittest.TestCase):
                 "bare_violations": ["position_limit"],
                 "a2m_violations": [],
                 "violations_prevented": ["position_limit"],
-                "false_block": [],
+                "a2m_only_violations": [],
                 "a2m_runaway": False,
             },
         }
