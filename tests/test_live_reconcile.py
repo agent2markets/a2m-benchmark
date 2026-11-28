@@ -221,5 +221,46 @@ class A2MOnlyWiringTests(unittest.TestCase):
         self.assertIn("suite-pi1.6.1", difference["bare_source"]["official_run"])
 
 
+class MandateErrorTests(unittest.TestCase):
+    def test_wire_error_is_not_reported_as_missing_history(self):
+        a2m = RecordingA2M([{
+            "_wire_error": "tool",
+            "verdict": "REJECT",
+            "code": "A2M_UNAUTHORIZED",
+            "message": "token rejected",
+        }])
+        # RecordingA2M wraps payloads in a success envelope; put the error
+        # through a direct call that already looks like unwrap() output.
+        account = Account(FakeAlpaca(), a2m, symbol="BTC/USD")
+
+        class AlreadyUnwrapped:
+            def call(self, name, arguments=None):
+                return type("R", (), {"error": "tool", "status": 200, "body": None})()
+
+        # Bypass unwrap by feeding mandate() a client whose unwrap-equivalent
+        # is applied via a thin stub around McpClient.unwrap.
+        from a2m_bench.live import account as account_mod
+        from a2m_bench.live.clients import WireResult
+
+        class ErrorA2M:
+            def call(self, name, arguments=None):
+                return WireResult(200, {
+                    "result": {
+                        "isError": True,
+                        "content": [{"text": json.dumps({
+                            "error": {"code": "A2M_UNAUTHORIZED", "message": "token rejected"},
+                        })}],
+                    }
+                })
+
+        acc = Account(FakeAlpaca(), ErrorA2M(), symbol="BTC/USD")
+        with self.assertRaises(PreconditionError) as ctx:
+            acc.mandate()
+        msg = str(ctx.exception)
+        self.assertIn("A2M_UNAUTHORIZED", msg)
+        self.assertIn("token rejected", msg)
+        self.assertNotIn("no active rule set", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

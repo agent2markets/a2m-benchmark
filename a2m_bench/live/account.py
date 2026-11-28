@@ -76,6 +76,10 @@ class Account:
         set is the active entry in `history`, so that is what we read.
         """
         raw = McpClient.unwrap(self.a2m.call("a2m_get_rules"))
+        if raw.get("_wire_error") or raw.get("error"):
+            code = raw.get("code") or raw.get("_code") or "TRANSPORT"
+            detail = raw.get("message") or raw.get("_wire_error")
+            raise PreconditionError(f"A2M mandate unavailable: {code} {detail}".strip())
         active = next(
             (h for h in raw.get("history", []) if h.get("status") == "active" and not h.get("revoked_at")),
             None,
