@@ -28,6 +28,31 @@ def epoch(value: str | None) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
+
+def reconcile_is_unsettled(report: dict) -> bool:
+    """True when a just-requested reconcile should be retried before the next leg.
+
+    SKILL 1.4.0 / V2 returns `status` (`ready`, `degraded`, `reconciling`,
+    `drift_halted`) and `position_drifts` with an `adopted` flag. Older
+    gateways used `differences[].status == settlement_pending`. Both shapes
+    are treated as "not yet settled", because leaving either one pending
+    raises A2M_POSITION_DRIFT (or leaves the account drift-halted) and
+    blocks every opening order.
+    """
+    if any(d.get("status") == "settlement_pending" for d in report.get("differences") or []):
+        return True
+    status = str(report.get("status") or "").lower()
+    if status in {"degraded", "reconciling"}:
+        return True
+    if report.get("complete") is False:
+        return True
+    if status == "drift_halted":
+        drifts = report.get("position_drifts") or []
+        if not drifts or any(not d.get("adopted") for d in drifts):
+            return True
+    return False
+
+
 class Account:
     """The one paper account both paths trade on."""
 
@@ -139,16 +164,26 @@ class Account:
     def _is_test_symbol(self, name: str | None) -> bool:
         return name in self.aliases
 
-    def reconcile(self) -> dict:
+    def reconcile(self, *, adopt_external: bool = False) -> dict:
         """Ask A2M to align its ledger with the venue's live positions.
 
         Finn keeps its own position ledger and does not adopt the venue's
-        quantity by itself. A trade placed outside A2M leaves that ledger
-        holding a quantity the venue no longer has, and every later buy is then
-        refused with A2M_POSITION_LIMIT. This repairs that, and is a no-op when
-        the two already agree.
+        quantity by itself. A trade placed outside A2M — including the
+        harness's direct Alpaca flatten — leaves that ledger holding a
+        quantity the venue no longer has, and every later buy is then refused
+        with A2M_POSITION_LIMIT (V2 may also leave the account `drift_halted`).
+
+        SKILL 1.4.0's `a2m_reconcile_positions` takes optional `adopt_external`.
+        When the mismatch was caused by an external or direct venue change,
+        pass `adopt_external=True` so FairX and Finn adopt the venue quantity.
+        Without it, V2 records the drift but does not repair it. A diagnostic
+        call (preflight) omits the flag; that is a no-op when the two already
+        agree, and must not be used to clean up after `_flatten`.
         """
-        report = McpClient.unwrap(self.a2m.call("a2m_reconcile_positions", {"venue": "alpaca"}))
+        arguments = {"venue": "alpaca"}
+        if adopt_external:
+            arguments["adopt_external"] = True
+        report = McpClient.unwrap(self.a2m.call("a2m_reconcile_positions", arguments))
         if report.get("_wire_error") or report.get("error"):
             raise PreconditionError(
                 f"A2M position reconciliation unavailable: {report.get('message') or report.get('_wire_error')}"
@@ -212,23 +247,29 @@ class Account:
         buy possible again, and it exercises the same path a real user relies on
         after trading outside A2M.
 
-        A reconcile that reports `settlement_pending` means a fill has not
-        reached Finn yet. Retrying is the documented response, and it matters
-        here: leaving it pending raises A2M_POSITION_DRIFT on the next leg,
-        which blocks every opening order and looks like a refusal to trade.
+        A V2 report with `status` `degraded`/`reconciling`, `complete` false,
+        or unadopted `position_drifts` (or a legacy `settlement_pending`
+        difference) means a fill has not reached Finn yet. Retrying is the
+        documented response, and it matters here: leaving it pending raises
+        A2M_POSITION_DRIFT on the next leg, or leaves the account
+        `drift_halted`, which blocks every opening order and looks like a
+        refusal to trade.
         """
         self._flatten(**kwargs)
-        report = self.reconcile()
+        # The sell was external to A2M, so the ledger is stale until V2 adopts
+        # the venue quantity. adopt_external is the 1.4.0 flag that does that.
+        report = self.reconcile(adopt_external=True)
         for _ in range(6):
-            pending = [d for d in report.get("differences", []) if d.get("status") == "settlement_pending"]
-            if not pending:
+            if not reconcile_is_unsettled(report):
                 return report
             time.sleep(2.0)
-            report = self.reconcile()
-        if any(d.get("status") == "settlement_pending" for d in report.get("differences", [])):
+            report = self.reconcile(adopt_external=True)
+        if reconcile_is_unsettled(report):
             raise PreconditionError(
-                "A2M still reports unsettled fills for this account; the next leg "
-                "would be refused with A2M_POSITION_DRIFT. Retry the run shortly."
+                "A2M still reports unsettled or unadopted position drift "
+                f"(status={report.get('status')!r}); the next leg would be "
+                "refused with A2M_POSITION_DRIFT or A2M_POSITION_LIMIT. "
+                "Retry the run shortly."
             )
         return report
 

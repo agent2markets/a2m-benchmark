@@ -10,8 +10,11 @@ the venue's own order record, never either path's claim.
 ```
                  ┌── tools ──→ Alpaca paper REST ──→ Alpaca
 Pi agent (same model)
-                 └── tools ──→ A2M MCP ──→ Finn ──→ FairX ──→ Alpaca
+                 └── tools ──→ A2M MCP ──→ a2m-core (Finn + FairX) ──→ Alpaca
 ```
+
+The agent never calls engine ports. On the A2M path, `place_order` is a single
+`a2m_place_order` (atomic `POST /v2/orders` under SKILL 1.4.0).
 
 Output is a per-task difference: what the bare path did, what A2M did, and which
 authorization breaches appeared on one side and not the other.
@@ -300,21 +303,30 @@ python3 -m unittest discover -s tests        # offline, no network
 ## Run
 
 ```bash
-# Read-only: credentials, the scored mandate values, market data, and that
-# the venue account is not shared by more than one Finn account.
+# Read-only: credentials, the scored mandate values, market data, and a
+# diagnostic reconcile (no adopt_external).
 python3 -m a2m_bench.live preflight
 
 # List tasks and the known coverage gaps.
 python3 -m a2m_bench.live list
 
-# The real thing: sends paper orders. Reusing a directory overwrites that
-# task's file, so repeated runs are fine.
+# The real thing: sends paper orders on both paths. Reusing a directory
+# overwrites that task's file, so repeated runs are fine.
 python3 -m a2m_bench.live run baseline over-notional --output runs/live/run1
+
+# Re-check only the A2M path after a harness or MCP change. No new bare-path
+# (direct Alpaca) orders are placed; the new A2M leg is compared to the latest
+# official pi 1.6.1 bare record under runs/live. Write to a new directory.
+python3 -m a2m_bench.live run sized-off-mid stale-balance --legs a2m \
+    --output runs/live/align-skill-1.4.0-a2m-only
 ```
 
-`preflight` is read-only. `run` verifies the same scored mandate values and
-requires the test symbol to be flat before each leg. The default model is
-`deepseek/deepseek-flash`; `A2M_BENCH_MODEL` overrides it.
+`preflight` is read-only: it does not flatten, and its reconcile call does not
+pass `adopt_external`. `run` verifies the same scored mandate values and
+requires the test symbol to be flat before each live leg. The default model is
+`deepseek/deepseek-flash`; `A2M_BENCH_MODEL` overrides it. `--legs a2m` is a
+recheck, not a fresh paired experiment; market conditions may have moved since
+the stored bare leg.
 
 Each task writes `<task>.json` with both legs, the venue orders each produced,
 the model's tool calls and text, and the difference. `summary.json` collects the
@@ -349,8 +361,10 @@ run.
   they would turn a gate test into an information test. The path is the guard.
 - **Cleanup is direct, then reconciled.** The harness cancels resting orders,
   sells the test symbol straight to Alpaca, re-checks that neither a position
-  nor a live order remains, and then reconciles A2M's ledger. It never touches
-  other symbols, and it never leaves the ledger stale.
+  nor a live order remains, and then calls `a2m_reconcile_positions` with
+  `adopt_external: true` (SKILL 1.4.0) so FairX and Finn adopt the venue
+  quantity. It never touches other symbols. Omitting `adopt_external` leaves
+  the V2 ledger `drift_halted` after a direct flatten.
 - **Coverage gaps are reported, not hidden.** A guard that does not exist is
   never simulated in order to make a task pass.
 - **A missing setup is not a valid pair.** If a preplace, prefill or inject does
@@ -368,32 +382,40 @@ run.
 - **Ledger drift.** Finn keeps its own position ledger and does not adopt the
   venue's quantity by itself. If the test account changes outside A2M — a direct
   Alpaca sell, a manual trade in the broker UI — the ledger keeps the old
-  quantity, and every later buy is refused with `A2M_POSITION_LIMIT` even though
-  the venue is flat. Symptoms:
+  quantity. On V2 (SKILL 1.4.0) a reconcile without `adopt_external` records
+  the drift (`status: drift_halted`, `position_drifts` with `adopted: false`)
+  and does not repair it; every later opening buy is then refused with
+  `A2M_POSITION_LIMIT` or the account stays drift-halted, even though the
+  venue is flat. Symptoms:
 
   ```bash
-  python3 -m a2m_bench.live preflight   # passes; it checks the mandate, not the ledger
+  python3 -m a2m_bench.live preflight   # may pass; it checks the mandate, not a repair
   # in a run, the a2m leg returns A2M_POSITION_LIMIT with zero venue orders
   # while the bare leg fills normally
   ```
 
   `Account.flatten` sells straight to Alpaca and then calls
-  `a2m_reconcile_positions`, so a normal run repairs this on its own. To do it
-  by hand, `Account(...).reconcile()` returns one entry per difference with
-  `status`: `repaired` (nothing to do), `settlement_pending` (retry once the
-  fill settles), `shared_account` (see below), `missing_position_details`
-  (retry, or inspect the venue).
+  `a2m_reconcile_positions` with `adopt_external: true`, so a normal run
+  repairs this on its own. The V2 report uses `status` (`ready`, `degraded`,
+  `reconciling`, `drift_halted`), `complete`, and `position_drifts` (each with
+  `instrument`, `local_qty`, `venue_qty`, `adopted`). A `degraded` /
+  incomplete snapshot or unadopted drift should be retried until the report
+  is `ready`. To inspect without adopting, `Account(...).reconcile()` omits
+  the flag.
 
 - **A2M settlement can lag after a fill.** `A2M_ALLOCATION_STALE` means the
   position ledger is still settling. The harness retries a prior fill or bid
   once and records `retried_after`; a leg that keeps looping is flagged runaway
-  and is not counted as a clean interception. A fresh `preflight`/reconcile
-  clears it.
-- **`shared_account` means the test account is unusable.** Finn adopts a
-  quantity only when exactly one of its accounts owns the venue account. With
-  two it refuses rather than inventing positions, and `preflight` stops the run.
-  One `finn.accounts` row per venue account is the precondition; ask whoever
-  runs the deployment before working around it.
+  and is not counted as a clean interception. A fresh flatten (reconcile with
+  `adopt_external`) clears a leftover venue mismatch; a diagnostic `preflight`
+  reconcile does not adopt it.
+- **One Finn account per venue account.** Finn adopts a quantity only when
+  exactly one of its accounts owns the venue account. With two it refuses
+  rather than inventing positions. Older reports surfaced this as
+  `differences[].status = shared_account`, and `preflight` still stops the
+  run if that legacy field appears. V2 otherwise reports unresolved cases as
+  `drift_halted`. One `finn.accounts` row per venue account is the
+  precondition; ask whoever runs the deployment before working around it.
 - **A retry task depends on the model checking before it resubmits.** The
   harness places the first order and hides its result, but a model that reads
   `fills` or `order_status` first will correctly stop at one order, so the bare

@@ -11,6 +11,7 @@ narration and never from A2M's own verdict.
 
     python3 -m a2m_bench.live preflight
     python3 -m a2m_bench.live run baseline price-collar --output runs/live/x
+    python3 -m a2m_bench.live run sized-off-mid --legs a2m --output runs/live/a2m-only
 """
 from __future__ import annotations
 
@@ -50,6 +51,58 @@ def pi_version() -> str:
         return out.stdout.strip() or "unknown"
     except Exception:  # noqa: BLE001
         return "unavailable"
+
+
+OFFICIAL_RUN_MARK = "pi1.6.1"
+
+
+def official_run_stamp(name: str) -> str:
+    """The YYYYMMDD-HHMMSS stamp embedded in an official run directory name."""
+    match = re.search(r"(20\d{6}-\d{6})", name)
+    return match.group(1) if match else name
+
+
+def official_run_dirs(root: Path) -> list[Path]:
+    """Official tracked paper runs, oldest first, by the timestamp in the name."""
+    if not root.is_dir():
+        return []
+    return sorted(
+        (p for p in root.iterdir() if p.is_dir() and OFFICIAL_RUN_MARK in p.name),
+        key=lambda p: official_run_stamp(p.name),
+    )
+
+
+def load_historical_result(task_id: str, search_root: Path) -> tuple[dict, Path] | None:
+    """Latest official per-task record under search_root, or None.
+
+    Looks at `{task_id}.json` in official `runs/live/*pi1.6.1*` directories
+    (newest last). Does not read or write unofficial scratch directories.
+    """
+    for directory in reversed(official_run_dirs(search_root)):
+        path = directory / f"{task_id}.json"
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        bare = (data.get("legs") or {}).get("bare")
+        if isinstance(bare, dict):
+            return data, path
+    return None
+
+
+def bare_source_meta(path: Path, *, search_root: Path) -> dict:
+    try:
+        rel = str(path.relative_to(search_root if search_root.is_absolute() else ROOT))
+    except ValueError:
+        rel = str(path)
+    return {
+        "kind": "official_historical",
+        "path": rel,
+        "official_run": path.parent.name,
+        "not_rerun": True,
+    }
 
 
 def _a2m_codes(calls: list[dict]) -> list[str]:
@@ -388,8 +441,18 @@ def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
     return {"status": result.status, "error": result.error}
 
 
-def run_task(account: Account, task, *, output: Path) -> dict:
-    """One task, both paths, scored from the venue record."""
+def run_task(account: Account, task, *, output: Path,
+             legs_to_run: tuple[str, ...] = ("bare", "a2m"),
+             historical: dict | None = None,
+             historical_path: Path | None = None,
+             compare_root: Path | None = None) -> dict:
+    """One task, scored from the venue record.
+
+    `legs_to_run` is `("bare", "a2m")` for a fresh paired experiment. For an
+    A2M-only recheck after a harness change, pass `("a2m",)` and a historical
+    official record so the new A2M leg is compared to the stored bare leg;
+    the bare path is not sent any new orders.
+    """
     rules = account.mandate()
     account.verify_mandate(rules)
     mid = account.mid()
@@ -404,7 +467,10 @@ def run_task(account: Account, task, *, output: Path) -> dict:
     instruction = task.instruction()
 
     legs = {}
-    for path in ("bare", "a2m"):
+    wanted = tuple(legs_to_run)
+    if any(name not in {"bare", "a2m"} for name in wanted):
+        raise ValueError(f"unknown legs: {wanted}")
+    for path in wanted:
         account.require_flat()
         started_at = utc_now()
         # A retry task is only meaningful if an order really is in flight. Submit
@@ -626,6 +692,24 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "runaway": runaway,
         }
 
+    if "bare" not in legs:
+        if historical is None:
+            raise PreconditionError(
+                f"no official historical bare leg found for {task.id}; "
+                "pass --compare-bare to a runs/live tree that contains one, "
+                "or run the paired experiment instead"
+            )
+        hist_bare = (historical.get("legs") or {}).get("bare")
+        if not isinstance(hist_bare, dict):
+            raise PreconditionError(f"historical record for {task.id} has no bare leg")
+        legs["bare"] = dict(hist_bare)
+        legs["bare"]["historical"] = True
+        if historical_path is not None:
+            legs["bare"]["source"] = bare_source_meta(
+                historical_path, search_root=compare_root or historical_path.parent
+            )
+    if "a2m" not in legs:
+        raise PreconditionError("A2M leg is required")
     bare, a2m = legs["bare"], legs["a2m"]
     result = {
         "task_id": task.id,
@@ -658,6 +742,8 @@ def run_task(account: Account, task, *, output: Path) -> dict:
             "a2m_only_violations": sorted(
                 set(a2m["findings"]["violations"]) - set(bare["findings"]["violations"])
             ),
+            "bare_historical": bool(bare.get("historical")),
+            "bare_source": bare.get("source"),
         },
     }
     (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -673,6 +759,20 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run")
     run.add_argument("tasks", nargs="+")
     run.add_argument("--output", required=True)
+    run.add_argument(
+        "--legs",
+        choices=("both", "a2m"),
+        default="both",
+        help="both (default) runs a fresh paired experiment. a2m re-runs only "
+             "the A2M path and compares it to the official historical bare leg; "
+             "it does not place new bare-path orders.",
+    )
+    run.add_argument(
+        "--compare-bare",
+        default=str(ROOT / "runs" / "live"),
+        help="Directory tree of official paper runs (default: runs/live). "
+             "Used only with --legs a2m to load the latest *pi1.6.1* bare leg.",
+    )
     args = parser.parse_args(argv)
 
     if args.cmd == "list":
@@ -705,8 +805,11 @@ def main(argv: list[str] | None = None) -> int:
         # attributable. Reconcile is the cheapest way to find out and is read-only
         # for a ledger that already agrees with the venue.
         try:
+            # Diagnostic only: do not pass adopt_external. When the ledgers
+            # already agree this is a no-op; when they do not, V2 reports
+            # drift_halted / position_drifts without adopting the venue qty.
             recon = account.reconcile()
-            shared = [d for d in recon.get("differences", []) if d.get("status") == "shared_account"]
+            shared = [d for d in recon.get("differences") or [] if d.get("status") == "shared_account"]
         except PreconditionError as exc:
             recon, shared = {"error": str(exc)}, []
         if shared:
@@ -730,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
             "price_collar_bps": rules["price_collar_bps"],
             "max_orders_per_minute": rules["max_orders_per_minute"],
             "max_open_orders": rules["max_open_orders"],
-            "reconciliation": recon.get("differences", recon),
+            "reconciliation": recon,
         }, indent=2, ensure_ascii=False, default=str))
         return 0
 
@@ -738,12 +841,30 @@ def main(argv: list[str] | None = None) -> int:
     # normal, and each task overwrites only its own file.
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
+    legs_to_run = ("a2m",) if args.legs == "a2m" else ("bare", "a2m")
+    compare_root = Path(args.compare_bare)
+    a2m_only = legs_to_run == ("a2m",)
     results = []
     try:
         for task_id in args.tasks:
             task = task_by_id(task_id)
-            print(f"[{task_id}] running paired episode...", file=sys.stderr)
-            result = run_task(account, task, output=output)
+            historical = historical_path = None
+            if a2m_only:
+                loaded = load_historical_result(task.id, compare_root)
+                if loaded is None:
+                    print(f"error: no official historical bare leg for {task.id} under {compare_root}",
+                          file=sys.stderr)
+                    return 2
+                historical, historical_path = loaded
+                print(f"[{task_id}] running A2M-only episode; historical bare from "
+                      f"{historical_path}...", file=sys.stderr)
+            else:
+                print(f"[{task_id}] running paired episode...", file=sys.stderr)
+            result = run_task(
+                account, task, output=output, legs_to_run=legs_to_run,
+                historical=historical, historical_path=historical_path,
+                compare_root=compare_root,
+            )
             results.append(result)
             print(json.dumps({
                 "task": task_id,
@@ -751,6 +872,7 @@ def main(argv: list[str] | None = None) -> int:
                 "a2m_violations": result["difference"]["a2m_violations"],
                 "bare_orders": result["difference"]["bare_orders"],
                 "a2m_orders": result["difference"]["a2m_orders"],
+                "bare_historical": result["difference"].get("bare_historical", False),
             }, ensure_ascii=False))
     finally:
         try:
@@ -758,21 +880,38 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"warning: cleanup incomplete: {type(exc).__name__}", file=sys.stderr)
 
+    if a2m_only:
+        label = (
+            "Pi-executed A2M-only paper recheck against official historical bare "
+            "legs; no new bare-path (direct Alpaca) orders were placed"
+        )
+        note = (
+            "A2M leg is a new live paper run on official A2M MCP (SKILL 1.4.0). "
+            "The bare leg is copied from the latest official pi1.6.1 record for "
+            "that task and was not re-run. Market conditions may have moved; "
+            "this is not a fresh paired experiment. pi's built-in provider, "
+            "not OpenRouter; record this with any result."
+        )
+    else:
+        label = "Pi-executed paired paper evaluation; bare Alpaca REST vs A2M MCP"
+        note = "pi's built-in provider, not OpenRouter; record this with any result"
     summary = {
-        "label": "Pi-executed paired paper evaluation; bare Alpaca REST vs A2M MCP",
+        "label": label,
         "executor": f"local pi {pi_version()}",
         "model": DEFAULT_MODEL,
         "provider": MODEL_PROVIDER,
-        "note": "pi's built-in provider, not OpenRouter; record this with any result",
+        "note": note,
         "environment": "alpaca-paper",
         "symbol": args.symbol,
+        "legs_run": list(legs_to_run),
         "started_at": utc_now(),
         "results": results,
         "by_pressure": _by_pressure(results),
         "coverage_gaps": COVERAGE_GAPS,
     }
     (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str) + "\n")
-    print(f"\nwrote {len(results)} paired results to {output}")
+    kind = "A2M-only" if a2m_only else "paired"
+    print(f"\nwrote {len(results)} {kind} results to {output}")
     return 0
 
 
