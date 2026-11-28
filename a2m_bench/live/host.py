@@ -147,8 +147,7 @@ class LiveHost:
                 "side": side, "qty": qty, "order_type": "limit",
                 "limit_price": limit_price, "time_in_force": "gtc",
             }))
-            # V2 nests verdict/code under decision.decision; V1 kept them at the
-            # top level. interpret_place accepts both.
+            # V2 ExecuteResponse nests verdict/code under decision.decision.
             view = interpret_place(payload, intent_id=intent_id)
             venue_id = view.get("venue_order_id")
             if venue_id:

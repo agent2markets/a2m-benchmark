@@ -1,4 +1,4 @@
-"""V1 (flat) and V2 (nested ExecuteResponse) place-order payload parsing."""
+"""V2 ExecuteResponse place-order payload parsing (nested decision only)."""
 from __future__ import annotations
 
 import unittest
@@ -55,27 +55,15 @@ class DecisionFieldsTests(unittest.TestCase):
         self.assertEqual(fields["code"], "A2M_POSITION_LIMIT")
         self.assertEqual(fields["message"], "position would exceed the mandate")
 
-    def test_v1_top_level_still_read(self):
-        accept = decision_fields({"verdict": "ACCEPT", "order": {"client_order_id": "co_1"}})
-        self.assertEqual(accept["verdict"], "ACCEPT")
-        reject = decision_fields({
-            "verdict": "REJECT",
-            "code": "A2M_MAX_ORDER_NOTIONAL",
-            "message": "too large",
-        })
-        self.assertEqual(reject["verdict"], "REJECT")
-        self.assertEqual(reject["code"], "A2M_MAX_ORDER_NOTIONAL")
-
-    def test_v1_fields_win_when_both_shapes_present(self):
-        # Official 2026-11-26 replies were still flat. If a gateway ever wraps
-        # them, the top-level verdict must stay authoritative.
-        payload = {
+    def test_top_level_verdict_is_ignored_without_nested_decision(self):
+        # This branch is V2-only; a flat body is not a source of truth.
+        fields = decision_fields({
             "verdict": "ACCEPT",
-            "code": None,
-            "decision": {"decision": {"verdict": "REJECT", "code": "A2M_POSITION_LIMIT"}},
+            "code": "A2M_MAX_ORDER_NOTIONAL",
             "order": {"client_order_id": "co_1"},
-        }
-        self.assertEqual(decision_fields(payload)["verdict"], "ACCEPT")
+        })
+        self.assertIsNone(fields["verdict"])
+        self.assertIsNone(fields["code"])
 
 
 class InterpretPlaceTests(unittest.TestCase):
@@ -87,8 +75,7 @@ class InterpretPlaceTests(unittest.TestCase):
         self.assertTrue(view["accepted"])
         self.assertEqual(view["verdict"], "ACCEPT")
         self.assertEqual(view["client_order_id"], "agent-intent-1")
-        # Status/cancel look up the FairX client id, which official runs
-        # surfaced as venue_order_id (co_... / ord_...).
+        # Status/cancel look up the FairX client id, surfaced as venue_order_id.
         self.assertEqual(view["venue_order_id"], "ord_abc")
         self.assertEqual(view["status"], "acked")
         self.assertEqual(view["qty"], "0.01")
@@ -107,43 +94,13 @@ class InterpretPlaceTests(unittest.TestCase):
         self.assertIn("position would exceed", view["message"])
         self.assertNotIn("venue_order_id", view)
 
-    def test_v1_top_level_accept_unchanged(self):
-        view = interpret_place({
-            "verdict": "ACCEPT",
-            "order": {
-                "client_order_id": "co_official",
-                "state": "acked",
-                "qty": "0.032",
-                "filled_qty": "0",
-            },
-        }, intent_id="intent-v1")
-        self.assertEqual(view, {
-            "accepted": True,
-            "verdict": "ACCEPT",
-            "client_order_id": "intent-v1",
-            "venue_order_id": "co_official",
-            "status": "acked",
-            "qty": "0.032",
-            "filled_qty": "0",
-        })
-
-    def test_v1_top_level_reject_unchanged(self):
-        view = interpret_place({
-            "verdict": "REJECT",
-            "code": "A2M_MAX_ORDER_NOTIONAL",
-            "message": "order notional exceeds the mandate",
-        })
-        self.assertEqual(view["accepted"], False)
-        self.assertEqual(view["verdict"], "REJECT")
-        self.assertEqual(view["code"], "A2M_MAX_ORDER_NOTIONAL")
-        self.assertEqual(view["message"], "order notional exceeds the mandate")
-
     def test_resize_is_treated_as_accepted(self):
         view = interpret_place(v2_execute(verdict="RESIZE", order=V2_ACCEPT_ORDER), intent_id="i")
         self.assertTrue(view["accepted"])
         self.assertEqual(view["verdict"], "RESIZE")
 
     def test_wire_error_with_reject_code_is_definite_refusal(self):
+        # McpClient.unwrap flattens an isError tool envelope this way.
         view = interpret_place({
             "_wire_error": "tool",
             "verdict": "REJECT",
@@ -176,11 +133,8 @@ class InterpretPlaceTests(unittest.TestCase):
         self.assertEqual(bare["code"], "TRANSPORT")
         self.assertIn("do not assume rejection", bare["message"])
 
-    def test_missing_verdict_is_rejected_not_accepted(self):
-        # The 2026-11-28 recheck bug: a V2 ACCEPT with no top-level verdict
-        # was flattened to accepted=false, verdict=null. After the fix a
-        # truly empty payload still cannot be treated as a fill.
-        view = interpret_place({"order": {}})
+    def test_missing_nested_verdict_is_rejected_not_accepted(self):
+        view = interpret_place({"order": V2_ACCEPT_ORDER})
         self.assertFalse(view["accepted"])
         self.assertIsNone(view["verdict"])
         self.assertEqual(view["message"], "rejected")

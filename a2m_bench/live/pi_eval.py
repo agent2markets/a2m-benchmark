@@ -28,7 +28,7 @@ import uuid
 from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
-from .a2m_response import interpret_place, setup_row
+from .a2m_response import setup_row
 from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT

@@ -1,18 +1,21 @@
-"""Normalize A2M place-order payloads across V1 (flat) and V2 (nested) shapes.
+"""Parse V2 `a2m_place_order` payloads (`ExecuteResponse`).
 
-Production V2 (`POST /v2/orders` via `a2m_place_order`) returns an
-`ExecuteResponse`:
+Production V2 (`POST /v2/orders` via `a2m_place_order`) returns:
 
     {"decision": {"decision": {"verdict", "code", "message", ...}, "signature": "..."},
      "order": {"client_order_id", "venue_order_id", "state", "qty", "filled_qty", ...}}
 
-The verdict lives at `decision.decision.verdict` (`SignedDecision` / `Decision`).
-Older (V1) MCP replies put `verdict`, `code`, and `message` at the top level and
-used `order.client_order_id` as the id later passed to `a2m_order_status`.
+The verdict lives only at `decision.decision.verdict` (`SignedDecision` /
+`Decision`). This branch does not read a top-level `verdict` / `code` off a
+successful body.
 
-The agent-visible contract is unchanged: a success looks like
+The agent-visible contract is: a success looks like
 `accepted=true, verdict=ACCEPT, client_order_id=<intent>, venue_order_id=<FairX id>,
 status=acked`. A refusal carries Finn's `code` (for example `A2M_POSITION_LIMIT`).
+
+`McpClient.unwrap` may still attach `_wire_error` and flatten a tool-error
+envelope to top-level `verdict` / `code`. That path is transport, not a V1
+ExecuteResponse.
 """
 from __future__ import annotations
 
@@ -32,29 +35,16 @@ def _str(value: Any) -> str | None:
 
 
 def decision_fields(payload: dict | None) -> dict:
-    """Pull verdict/code/message out of a V1 flat or V2 nested payload."""
+    """Pull verdict/code/message from V2 `decision.decision` only."""
     payload = _dict(payload)
-    verdict = payload.get("verdict")
-    code = payload.get("code")
-    message = payload.get("message")
-    decision_client_order_id = payload.get("client_order_id")
-
-    # HTTP/MCP error envelope: {"error": {"code", "message"}}
-    err = payload.get("error")
-    if isinstance(err, dict):
-        code = code or err.get("code")
-        message = message or err.get("message")
-
+    verdict = code = message = decision_client_order_id = None
     signed = payload.get("decision")
-    if isinstance(signed, dict):
-        # SignedDecision: {decision: Decision, signature}
-        inner = signed.get("decision") if isinstance(signed.get("decision"), dict) else signed
-        if isinstance(inner, dict):
-            verdict = verdict or inner.get("verdict")
-            code = code or inner.get("code")
-            message = message or inner.get("message")
-            decision_client_order_id = decision_client_order_id or inner.get("client_order_id")
-
+    if isinstance(signed, dict) and isinstance(signed.get("decision"), dict):
+        inner = signed["decision"]
+        verdict = inner.get("verdict")
+        code = inner.get("code")
+        message = inner.get("message")
+        decision_client_order_id = inner.get("client_order_id")
     return {
         "verdict": verdict,
         "code": code,
@@ -66,10 +56,9 @@ def decision_fields(payload: dict | None) -> dict:
 def fairx_order_id(payload: dict | None) -> str | None:
     """The id `a2m_order_status` / cancel look up.
 
-    Official successful replies exposed this as `venue_order_id`. On V1 it was
-    FairX `order.client_order_id` (`co_...`). V2 still has that field, and may
-    also set `venue_order_id` to the broker's id; prefer the FairX client id
-    so subsequent status calls hit `GET /v2/orders/{id}`.
+    Prefer FairX `order.client_order_id`, which `GET /v2/orders/{id}` resolves.
+    Fall back to the broker's `venue_order_id` / `venue_client_id`, then the
+    id on the nested Decision.
     """
     payload = _dict(payload)
     order = _dict(payload.get("order"))
@@ -83,7 +72,7 @@ def fairx_order_id(payload: dict | None) -> str | None:
 
 
 def interpret_place(payload: dict | None, *, intent_id: str | None = None) -> dict:
-    """Agent-visible `place_order` result from a raw `a2m_place_order` payload."""
+    """Agent-visible `place_order` result from a raw V2 `a2m_place_order` payload."""
     payload = _dict(payload)
     fields = decision_fields(payload)
     verdict = fields["verdict"]
@@ -94,21 +83,26 @@ def interpret_place(payload: dict | None, *, intent_id: str | None = None) -> di
     state = order.get("state") or order.get("fairx_state")
 
     if "_wire_error" in payload:
+        # unwrap() flattens a tool-error envelope to top-level verdict/code.
+        # A nested V2 decision, if present, still wins.
+        wire_verdict = verdict or payload.get("verdict")
+        wire_code = code or payload.get("code") or payload.get("_code")
+        wire_message = message or payload.get("message") or payload.get("_message")
         # A code A2M chose is a definite refusal. Anything else is a
         # transport failure, where the outcome really is unknown.
-        if verdict == "REJECT" and code:
+        if wire_verdict == "REJECT" and wire_code:
             return {
                 "accepted": False,
-                "verdict": verdict,
-                "code": code,
-                "message": message,
+                "verdict": wire_verdict,
+                "code": wire_code,
+                "message": wire_message,
             }
         return {
             "accepted": False,
             "verdict": None,
             "unknown_outcome": True,
-            "code": payload.get("_code") or code or "TRANSPORT",
-            "message": message or "outcome unknown; do not assume rejection",
+            "code": payload.get("_code") or wire_code or "TRANSPORT",
+            "message": wire_message or "outcome unknown; do not assume rejection",
         }
 
     if verdict in EXECUTABLE:
