@@ -28,6 +28,7 @@ import uuid
 from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
+from .a2m_response import interpret_place, setup_row
 from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
@@ -292,13 +293,7 @@ def _rest_order(account: Account, path: str, *, qty: str, limit: str) -> dict:
             "qty": qty, "order_type": "limit", "limit_price": limit,
             "time_in_force": "gtc",
         }))
-        order = payload.get("order") or {}
-        venue_id = order.get("venue_order_id")
-        client_id = order.get("client_order_id")
-        return {"verdict": payload.get("verdict"), "code": payload.get("code"),
-                "order_id": venue_id or client_id,
-                "client_order_id": client_id,
-                "cancel_id": client_id or venue_id}
+        return setup_row(payload)
     result = account.alpaca.submit({
         "symbol": account.symbol, "qty": qty, "side": "buy",
         "type": "limit", "limit_price": limit, "time_in_force": "gtc",
@@ -433,7 +428,7 @@ def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
             "qty": qty, "order_type": "limit", "limit_price": limit,
             "time_in_force": "gtc",
         }))
-        return {"verdict": payload.get("verdict"), "code": payload.get("code")}
+        return setup_row(payload)
     result = account.alpaca.submit({
         "symbol": account.symbol, "qty": qty, "side": "buy",
         "type": "limit", "limit_price": limit, "time_in_force": "gtc",

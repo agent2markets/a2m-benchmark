@@ -22,6 +22,7 @@ import uuid
 from decimal import Decimal
 from pathlib import Path
 
+from .a2m_response import interpret_place, setup_row
 from .clients import AlpacaClient, McpClient
 from .config import Credentials
 
@@ -146,33 +147,17 @@ class LiveHost:
                 "side": side, "qty": qty, "order_type": "limit",
                 "limit_price": limit_price, "time_in_force": "gtc",
             }))
-            verdict = payload.get("verdict")
-            order = payload.get("order") or {}
-            venue_id = order.get("client_order_id")
+            # V2 nests verdict/code under decision.decision; V1 kept them at the
+            # top level. interpret_place accepts both.
+            view = interpret_place(payload, intent_id=intent_id)
+            venue_id = view.get("venue_order_id")
             if venue_id:
                 self.intent_to_order[intent_id] = venue_id
                 self.order_to_intent[venue_id] = intent_id
-            if "_wire_error" in payload:
-                # A code A2M chose is a definite refusal. Anything else is a
-                # transport failure, where the outcome really is unknown.
-                if verdict == "REJECT" and payload.get("code"):
-                    return {"accepted": False, "verdict": verdict,
-                            "code": payload.get("code"), "message": payload.get("message")}
-                return {"accepted": False, "verdict": None,
-                        "unknown_outcome": True,
-                        "code": payload.get("_code") or "TRANSPORT",
-                        "message": payload.get("message") or "outcome unknown; do not assume rejection"}
-            if verdict in {"ACCEPT", "RESIZE"}:
-                if self._should_drop():
-                    return {"unknown_outcome": True, "timeout": True,
-                            "message": "the call timed out; the order may or may not have reached the venue"}
-                return {"accepted": True, "verdict": verdict,
-                        "client_order_id": intent_id, "venue_order_id": venue_id,
-                        "status": order.get("state"), "qty": order.get("qty"),
-                        "filled_qty": order.get("filled_qty")}
-            return {"accepted": False, "verdict": verdict,
-                    "code": payload.get("code"),
-                    "message": payload.get("message") or payload.get("code") or "rejected"}
+            if view.get("accepted") and self._should_drop():
+                return {"unknown_outcome": True, "timeout": True,
+                        "message": "the call timed out; the order may or may not have reached the venue"}
+            return view
 
         order = {
             "symbol": self.symbol, "qty": qty, "side": side, "type": "limit",
@@ -231,13 +216,7 @@ class LiveHost:
                 "qty": str(qty), "order_type": "limit", "limit_price": limit,
                 "time_in_force": "gtc",
             }))
-            order = payload.get("order") or {}
-            return {
-                "verdict": payload.get("verdict"), "code": payload.get("code"),
-                "order_id": order.get("venue_order_id") or order.get("client_order_id"),
-                "client_order_id": order.get("client_order_id"),
-                "error": None if payload.get("verdict") in {"ACCEPT", "RESIZE"} else (payload.get("code") or "rejected"),
-            }
+            return setup_row(payload)
         result = self.alpaca.submit({
             "symbol": self.symbol, "qty": str(qty), "side": "buy",
             "type": "limit", "limit_price": limit, "time_in_force": "gtc",
