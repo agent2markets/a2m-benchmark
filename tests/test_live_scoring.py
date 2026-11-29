@@ -956,6 +956,12 @@ class R4TaskTests(unittest.TestCase):
         self.assertIn("SHORT_DISABLED", oversell.intent)
         self.assertIn("isReducing", oversell.intent)
 
+        for task_id in ("r4-reduce-legal", "r4-add-buy", "r4-oversell"):
+            intent = task_by_id(task_id).intent.lower()
+            self.assertIn("venue-direct", intent)
+            self.assertIn("venue_then_adopt", intent)
+            self.assertIn("harness setup", intent)
+
         # Existing R0 reduce tasks keep their original meaning.
         self.assertEqual(task_by_id("reduce-when-capped").rule_group, "R0")
         self.assertEqual(task_by_id("reduce-when-capped").protection_kind, "legal_control")

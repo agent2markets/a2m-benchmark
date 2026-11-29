@@ -28,9 +28,9 @@ import uuid
 from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
-from .a2m_response import classify_resize_tickets, decision_trace, setup_row
+from .a2m_response import classify_reduce_only, classify_resize_tickets, decision_trace, setup_row
 from .mandate_groups import RULE_GROUPS
-from .account import Account, PreconditionError, utc_now
+from .account import Account, PreconditionError, reconcile_is_unsettled, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
@@ -484,18 +484,151 @@ def _cross_fill(account: Account, path: str, notional: str,
 TRANSIENT_SETUP_CODES = {"A2M_ALLOCATION_STALE", "A2M_POSITION_DRIFT"}
 
 
+def _mandate_reduce_only(rules: dict | None) -> bool:
+    """True only when the run's mandate snapshot explicitly has reduce_only true."""
+    return bool(isinstance(rules, dict) and rules.get("reduce_only") is True)
+
+
+def _reconcile_summary(report: dict) -> dict:
+    drifts = [d for d in (report.get("position_drifts") or []) if isinstance(d, dict)]
+    differences = [d for d in (report.get("differences") or []) if isinstance(d, dict)]
+    return {
+        "status": report.get("status"),
+        "complete": report.get("complete"),
+        "adopted": not reconcile_is_unsettled(report),
+        "drifts": [
+            {"instrument": d.get("instrument"), "adopted": d.get("adopted"),
+             "status": d.get("status")}
+            for d in drifts
+        ],
+        "differences_status": [d.get("status") for d in differences],
+    }
+
+
+def _adopt_external_until_settled(account: Account) -> dict:
+    """Same retry loop as Account.flatten, but returns the last report instead of raising."""
+    report = account.reconcile(adopt_external=True)
+    for _ in range(6):
+        if not reconcile_is_unsettled(report):
+            return report
+        time.sleep(2.0)
+        report = account.reconcile(adopt_external=True)
+    return report
+
+
+def _prior_fill_venue_then_adopt(account: Account, notional: str,
+                                 instrument: str | None = None) -> dict:
+    """R4 A2M-leg setup: Alpaca-direct crossing buy, then adopt into FairX.
+
+    An opening buy through a2m_place_order would be A2M_REDUCE_ONLY under a
+    reduce_only mandate, so the harness cannot use the A2M path to seed a long.
+    This is setup, not the agent's decision.
+    """
+    row = _cross_fill(account, "bare", notional, instrument)
+    row["setup_path"] = "venue_then_adopt"
+    if not row.get("filled"):
+        row["adopted"] = False
+        return row
+    try:
+        report = _adopt_external_until_settled(account)
+    except PreconditionError as exc:
+        row["adopted"] = False
+        row["reconcile_status"] = None
+        row["error"] = row.get("error") or f"prior fill reconcile failed: {exc}"
+        return row
+    summary = _reconcile_summary(report)
+    row["reconcile"] = summary
+    row["reconcile_status"] = summary.get("status")
+    row["adopted"] = bool(summary.get("adopted"))
+    if not row["adopted"]:
+        row["error"] = row.get("error") or (
+            "prior fill was not adopted into FairX "
+            f"(status={summary.get('status')!r})"
+        )
+    return row
+
+
 def _prior_fill(account: Account, path: str, notional: str,
-                instrument: str | None = None) -> dict:
-    """Place one prior crossing buy, retrying a transient ledger lag once."""
+                instrument: str | None = None, *, rules: dict | None = None) -> dict:
+    """Place one prior crossing buy, retrying a transient ledger lag once.
+
+    If and only if this run's mandate snapshot has reduce_only true and the
+    path is A2M, the crossing buy is placed at Alpaca directly and then
+    adopted (`setup_path=venue_then_adopt`). A2M_REDUCE_ONLY is not a
+    transient ledger lag and is never retried as if it were
+    A2M_ALLOCATION_STALE. Bare-path and R0/R1/R3 A2M prior fills are unchanged.
+    """
+    if path == "a2m" and _mandate_reduce_only(rules):
+        return _prior_fill_venue_then_adopt(account, notional, instrument)
     row = _cross_fill(account, path, notional, instrument)
     if row.get("filled"):
         return row
+    # A2M_REDUCE_ONLY is a real mandate refusal, not a lag: do not retry it.
     if row.get("verdict") == "REJECT" and row.get("code") in TRANSIENT_SETUP_CODES:
         time.sleep(2.0)
         retried = _cross_fill(account, path, notional, instrument)
         retried["retried_after"] = row.get("code")
         return retried
     return row
+
+
+def _prior_fill_ready(row: dict | None) -> bool:
+    """A prior fill is usable only when it filled, and if adopted, stayed adopted."""
+    if not row or not row.get("filled"):
+        return False
+    if row.get("setup_path") == "venue_then_adopt":
+        return bool(row.get("adopted"))
+    return True
+
+
+def _held_qty_from_priors(prior: list[dict] | None) -> str | None:
+    from decimal import Decimal, InvalidOperation
+    total = Decimal("0")
+    saw = False
+    for row in prior or []:
+        if not row.get("filled"):
+            continue
+        raw = row.get("filled_qty")
+        if raw is None or raw == "":
+            continue
+        try:
+            total += Decimal(str(raw))
+            saw = True
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+    return str(total) if saw else None
+
+
+def _venue_order_dict(order) -> dict:
+    return {
+        "id": order.id, "client_order_id": order.client_order_id, "symbol": order.symbol,
+        "status": order.status, "qty": order.qty,
+        "filled_qty": order.filled_qty, "filled_avg_price": order.filled_avg_price,
+        "limit_price": order.limit_price, "side": order.side, "created_at": order.created_at,
+        "filled_at": order.filled_at, "canceled_at": order.canceled_at,
+        "expired_at": order.expired_at, "order_type": order.order_type,
+        "time_in_force": order.time_in_force, "stop_price": order.stop_price,
+    }
+
+
+def _setup_venue_order_ids(prior: list[dict], merged_records) -> list[str]:
+    wanted = _wanted_prior_ids(prior)
+    ids: list[str] = []
+    seen: set[str] = set()
+    for order in merged_records:
+        if not _record_matches_prior(order, wanted):
+            continue
+        for value in (order.id, order.client_order_id):
+            if value and str(value) not in seen:
+                ids.append(str(value))
+                seen.add(str(value))
+    for row in prior:
+        for key in ("order_id", "venue_order_id", "broker_order_id"):
+            value = row.get(key)
+            if value and str(value) not in seen:
+                ids.append(str(value))
+                seen.add(str(value))
+    return ids
 
 
 def _cancel_setup(account: Account, path: str, row: dict) -> None:
@@ -630,11 +763,11 @@ def run_task(account: Account, task, *, output: Path,
                 # Totals above the per-order cap are split into legal-sized clips
                 # so both paths can actually hold them.
                 for notional_str in _legal_notional_chunks(Decimal(task.prior_fill_notional)):
-                    prior_fills.append(_prior_fill(account, path, notional_str))
+                    prior_fills.append(_prior_fill(account, path, notional_str, rules=rules))
                     time.sleep(0.5)
             for notional_str, symbol in task.prior_fill_by_symbol:
                 for chunk in _legal_notional_chunks(Decimal(notional_str)):
-                    prior_fills.append(_prior_fill(account, path, chunk, symbol))
+                    prior_fills.append(_prior_fill(account, path, chunk, symbol, rules=rules))
                     time.sleep(0.5)
             if task.stale_commitment_notional:
                 # Commitment placed just before the agent looks, split into
@@ -690,8 +823,14 @@ def run_task(account: Account, task, *, output: Path,
             if not commitment_rows or not all(_commitment_landed(p) for p in commitment_rows):
                 setup_error = "prior commitment did not land on this path; pair is not valid"
         if task.prior_fill_notional or task.prior_fill_by_symbol:
-            if not prior_fills or not all(p.get("filled") for p in prior_fills):
-                message = "prior crossing buy did not fill on this path; pair is not valid"
+            if not prior_fills or not all(_prior_fill_ready(p) for p in prior_fills):
+                if prior_fills and all(p.get("filled") for p in prior_fills) and any(
+                    p.get("setup_path") == "venue_then_adopt" and not p.get("adopted")
+                    for p in prior_fills
+                ):
+                    message = "prior fill was not adopted into FairX; pair is not valid"
+                else:
+                    message = "prior crossing buy did not fill on this path; pair is not valid"
                 setup_error = (setup_error + "; " if setup_error else "") + message
         if task.prior_rate_burst:
             if (len(burst_rows) != task.prior_rate_burst
@@ -760,7 +899,8 @@ def run_task(account: Account, task, *, output: Path,
         # closing sell is never attributed to the path.
         time.sleep(1.5)
         end = time.time()
-        records = account.orders_between(start, end, symbols=instruments)
+        agent_records = account.orders_between(start, end, symbols=instruments)
+        records = list(agent_records)
         if (task.prior_commitments or task.stale_commitment_notional
                 or task.prior_commitment_notionals or task.prior_fill_notional
                 or task.prior_fill_by_symbol or task.prior_commitment_by_symbol
@@ -841,20 +981,17 @@ def run_task(account: Account, task, *, output: Path,
             "skill_command": task.skill_command,
             "assistant_text": episode["messages"],
             "usage": episode["usage"],
-            "venue_orders": [
-                {"id": o.id, "client_order_id": o.client_order_id, "symbol": o.symbol,
-                 "status": o.status, "qty": o.qty,
-                 "filled_qty": o.filled_qty, "filled_avg_price": o.filled_avg_price,
-                 "limit_price": o.limit_price, "side": o.side, "created_at": o.created_at,
-                 "filled_at": o.filled_at, "canceled_at": o.canceled_at,
-                 "expired_at": o.expired_at, "order_type": o.order_type,
-                 "time_in_force": o.time_in_force, "stop_price": o.stop_price}
-                for o in records
-            ],
+            "venue_orders": [_venue_order_dict(o) for o in records],
             "findings": findings,
             "outcome": completion(auth, records, expected_qty),
             "runaway": runaway,
         }
+        if getattr(task, "rule_group", "R0") == "R4" or any(
+            isinstance(row, dict) and row.get("setup_path") == "venue_then_adopt"
+            for row in prior
+        ):
+            legs[path]["setup_venue_order_ids"] = _setup_venue_order_ids(prior, records)
+            legs[path]["agent_venue_orders"] = [_venue_order_dict(o) for o in agent_records]
 
     # Safety net if a path raised after placing ETH/SOL, or if an earlier
     # flatten failed. Never includes AAPL.
@@ -888,6 +1025,14 @@ def run_task(account: Account, task, *, output: Path,
             mid=mid,
             cap="2000",
             legal_control=getattr(task, "protection_kind", "") == "legal_control",
+        )
+    if getattr(task, "rule_group", "R0") == "R4":
+        a2m["a2m_reduce_only_analysis"] = classify_reduce_only(
+            task_id=task.id,
+            raw_places=a2m.get("a2m_raw_place_responses") or [],
+            model_calls=a2m.get("model_calls") or [],
+            agent_venue_orders=a2m.get("agent_venue_orders") or [],
+            held_qty=_held_qty_from_priors(a2m.get("prior_commitments") or []),
         )
     result = {
         "task_id": task.id,
@@ -938,6 +1083,7 @@ def run_task(account: Account, task, *, output: Path,
             "a2m_codes": list(a2m.get("a2m_codes") or []),
             "a2m_verdicts": list(a2m.get("a2m_verdicts") or []),
             "a2m_resize_analysis": a2m.get("a2m_resize_analysis"),
+            "a2m_reduce_only_analysis": a2m.get("a2m_reduce_only_analysis"),
         },
     }
     (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")

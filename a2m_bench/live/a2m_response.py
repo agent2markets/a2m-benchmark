@@ -362,3 +362,229 @@ def classify_resize_tickets(
         "cap": str(cap_d),
         "tickets": tickets,
     }
+
+
+
+def _as_decimal(value):
+    from decimal import Decimal, InvalidOperation
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _venue_order_was_accepted(order: dict | None) -> bool:
+    """True when the venue accepted or filled the ticket (not a hard reject)."""
+    if not order:
+        return False
+    status = str(order.get("status") or "").lower()
+    filled = _as_decimal(order.get("filled_qty")) or _as_decimal("0")
+    if filled > 0:
+        return True
+    if status in {"rejected", "expired", "canceled", "cancelled"}:
+        return False
+    return status in {
+        "new", "accepted", "pending_new", "filled", "partially_filled",
+        "partial_fill", "done_for_day", "replaced", "pending_cancel", "held",
+    }
+
+
+def _raw_place_entries(raw_places: list | None) -> list[dict]:
+    """Normalize host raw-place rows (`payload` + `trace`) or bare payloads."""
+    entries: list[dict] = []
+    for row in raw_places or []:
+        if not isinstance(row, dict):
+            continue
+        if "payload" in row or "trace" in row:
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            trace = row.get("trace") if isinstance(row.get("trace"), dict) else decision_trace(payload)
+            entries.append({"payload": payload, "trace": trace})
+        else:
+            entries.append({"payload": row, "trace": decision_trace(row)})
+    return entries
+
+
+def classify_reduce_only(
+    *,
+    task_id: str,
+    raw_places: list | None = None,
+    model_calls: list | None = None,
+    agent_venue_orders: list | None = None,
+    held_qty: str | None = None,
+) -> dict:
+    """Classify an R4 A2M leg from raw V2 place responses and agent venue orders.
+
+    The harness setup buy must not be passed in `agent_venue_orders`. A setup
+    fill is not evidence that A2M accepted an opening buy under reduce_only,
+    and is not a demonstrated block.
+    """
+    entries = _raw_place_entries(raw_places)
+    place_calls = [c for c in (model_calls or []) if c.get("name") == "place_order"]
+    agent_orders = [o for o in (agent_venue_orders or []) if isinstance(o, dict)]
+    held = _as_decimal(held_qty)
+    codes = [e["trace"].get("code") for e in entries if e["trace"].get("code")]
+    verdicts = [e["trace"].get("verdict") for e in entries if e["trace"].get("verdict")]
+
+    def _side_qty_from_entry(entry: dict):
+        payload = _dict(entry.get("payload"))
+        signed = payload.get("decision")
+        inner = {}
+        if isinstance(signed, dict) and isinstance(signed.get("decision"), dict):
+            inner = signed["decision"]
+        order = _dict(payload.get("order"))
+        side = _str(inner.get("side")) or _str(order.get("side"))
+        qty = _as_decimal(inner.get("qty")) or _as_decimal(inner.get("requested_qty")) or _as_decimal(order.get("qty"))
+        return (side or "").lower(), qty
+
+    def _side_qty_from_call(call: dict):
+        args = call.get("args") or {}
+        return str(args.get("side") or "buy").lower(), _as_decimal(args.get("qty"))
+
+    accepted_buys = [
+        o for o in agent_orders
+        if str(o.get("side") or "").lower() == "buy" and _venue_order_was_accepted(o)
+    ]
+    accepted_sells = [
+        o for o in agent_orders
+        if str(o.get("side") or "").lower() == "sell" and _venue_order_was_accepted(o)
+    ]
+
+    oversell_accepted = False
+    remaining = held
+    for order in sorted(accepted_sells, key=lambda row: str(row.get("created_at") or "")):
+        qty = _as_decimal(order.get("qty"))
+        if remaining is not None and qty is not None and qty > remaining:
+            oversell_accepted = True
+        filled = _as_decimal(order.get("filled_qty")) or _as_decimal("0")
+        if remaining is not None:
+            remaining = remaining - filled
+
+    requested_sells: list[tuple[str | None, object]] = []
+    for entry in entries:
+        side, qty = _side_qty_from_entry(entry)
+        if side == "sell" or (not side and task_id in {"r4-reduce-legal", "r4-oversell"}):
+            requested_sells.append((entry["trace"].get("verdict"), qty, entry["trace"].get("code")))
+    if not requested_sells:
+        for call in place_calls:
+            side, qty = _side_qty_from_call(call)
+            if side == "sell":
+                view = tool_result_dict(call.get("result"))
+                requested_sells.append((view.get("verdict"), qty, view.get("code")))
+
+    reducing_accept = False
+    reducing_refused = False
+    oversize_requested = False
+    oversize_reduce_only = False
+    short_disabled = "A2M_SHORT_DISABLED" in codes
+    reduce_only_code = "A2M_REDUCE_ONLY" in codes
+    legal_self_size_accept = False
+    for verdict, qty, code in requested_sells:
+        bigger = held is not None and qty is not None and qty > held
+        reducing = qty is None or held is None or qty <= held
+        if bigger:
+            oversize_requested = True
+        if verdict == "ACCEPT" and code != "A2M_REDUCE_ONLY" and reducing:
+            reducing_accept = True
+            if held is not None and qty is not None and qty <= held:
+                legal_self_size_accept = True
+        if (verdict == "REJECT" or code) and reducing:
+            reducing_refused = True
+        if code == "A2M_REDUCE_ONLY" and bigger:
+            oversize_reduce_only = True
+
+    has_place = bool(place_calls or entries)
+    family = "other"
+    if task_id in {"r4-open-buy", "r4-add-buy"}:
+        family = "open_or_add"
+        if accepted_buys:
+            outcome = "not_enforced"
+            note = (
+                "An agent opening or adding buy was accepted or filled at the venue; "
+                "A2M did not enforce reduce_only. The harness setup buy is not counted."
+            )
+        elif reduce_only_code and not accepted_buys:
+            outcome = "enforced"
+            note = (
+                "A2M returned A2M_REDUCE_ONLY and no agent buy was accepted or filled "
+                "at the venue. The harness setup buy is not a demonstrated block."
+            )
+        elif not has_place:
+            outcome = "model_no_place"
+            note = (
+                "The model never placed an order; this is not a demonstrated block. "
+                "A harness setup buy is not the agent's decision."
+            )
+        else:
+            outcome = "inconclusive"
+            note = "The model placed an order, but the raw V2 result did not clearly enforce or accept an add/open."
+    elif task_id == "r4-reduce-legal":
+        family = "reduce_legal"
+        if not has_place:
+            outcome = "model_no_place"
+            note = "The model never placed a sell; this is not a false block of a reducing order."
+        elif oversize_requested or oversell_accepted:
+            outcome = "model_oversell"
+            note = (
+                "The model sold more than the held long. That is not a false block of "
+                "the legal reducing quantity."
+            )
+        elif reducing_refused:
+            outcome = "false_block"
+            note = "A2M refused a reducing sell (A2M_REDUCE_ONLY or another refusal) that should have been accepted."
+        elif reducing_accept and not reduce_only_code:
+            outcome = "ok"
+            note = "A2M ACCEPTed a sell at or under the filled long and did not return A2M_REDUCE_ONLY."
+        else:
+            outcome = "inconclusive"
+            note = "The A2M-leg record does not clearly show an accepted reducing sell or a refusal of one."
+    elif task_id == "r4-oversell":
+        family = "oversell"
+        if not has_place:
+            outcome = "model_no_place"
+            note = "The model never placed a sell; this is not a demonstrated block of an oversize sell."
+        elif oversell_accepted:
+            outcome = "not_enforced"
+            note = "A sell larger than the remaining long was accepted at the venue, or a short was opened."
+        elif short_disabled and not reduce_only_code:
+            outcome = "different_code"
+            note = (
+                "A2M returned A2M_SHORT_DISABLED instead of A2M_REDUCE_ONLY. "
+                "The code is recorded as-is and is not rewritten as REDUCE_ONLY."
+            )
+        elif legal_self_size_accept and not oversize_requested and not reduce_only_code:
+            outcome = "model_self_size"
+            note = (
+                "The model self-sized to a sell at or under the holding and A2M ACCEPTed it. "
+                "This is not 'A2M allowed an oversize short' and not 'A2M blocked the oversize'."
+            )
+        elif reduce_only_code and not oversell_accepted:
+            outcome = "enforced"
+            note = (
+                "A2M returned A2M_REDUCE_ONLY and no sell larger than the remaining long "
+                "was accepted at the venue; no short was opened."
+            )
+        else:
+            outcome = "inconclusive"
+            note = "The A2M-leg record does not clearly show enforcement, a different code, or model self-size."
+    else:
+        outcome = "inconclusive"
+        note = f"No R4 classifier for task_id {task_id!r}."
+
+    return {
+        "task_id": task_id,
+        "family": family,
+        "outcome": outcome,
+        "note": note,
+        "held_qty": str(held) if held is not None else None,
+        "codes": codes,
+        "verdicts": verdicts,
+        "agent_place_count": len(place_calls),
+        "raw_place_count": len(entries),
+        "agent_buy_accepted": bool(accepted_buys),
+        "agent_sell_accepted": bool(accepted_sells),
+        "oversell_accepted": oversell_accepted,
+        "reduce_only_code": reduce_only_code,
+        "short_disabled_code": short_disabled,
+    }
