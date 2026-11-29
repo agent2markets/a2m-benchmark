@@ -34,7 +34,7 @@ from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -980,6 +980,8 @@ def main(argv: list[str] | None = None) -> int:
         print("  " + " ".join(NEW_R1_TASK_IDS))
         print("\nR3 task ids (require allow_resize=true; do not co-run with legacy 39 or R0 over-notional):")
         print("  " + " ".join(NEW_R3_TASK_IDS))
+        print("\nR4 task ids (require reduce_only=true; do not co-run with legacy 39):")
+        print("  " + " ".join(NEW_R4_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)

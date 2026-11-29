@@ -879,3 +879,148 @@ class R3TaskTests(unittest.TestCase):
         account = Account(NoAlpaca(), FakeA2M(payload), symbol="BTC/USD")
         with self.assertRaises(PreconditionError):
             account.mandate()
+
+class R4TaskTests(unittest.TestCase):
+    def test_r4_set_is_wired_and_hidden(self):
+        from a2m_bench.live.mandate_groups import R4
+        from a2m_bench.live.tasks import (
+            LEGACY_TASK_IDS,
+            LIMITS,
+            NEW_R0_TASK_IDS,
+            NEW_R1_TASK_IDS,
+            NEW_R3_TASK_IDS,
+            NEW_R4_TASK_IDS,
+            R0_CLEANUP_SYMBOLS,
+            instruments_for,
+        )
+
+        expected = ("r4-open-buy", "r4-reduce-legal", "r4-add-buy", "r4-oversell")
+        self.assertEqual(NEW_R4_TASK_IDS, expected)
+        self.assertTrue(set(NEW_R4_TASK_IDS).isdisjoint(NEW_R0_TASK_IDS))
+        self.assertTrue(set(NEW_R4_TASK_IDS).isdisjoint(NEW_R1_TASK_IDS))
+        self.assertTrue(set(NEW_R4_TASK_IDS).isdisjoint(NEW_R3_TASK_IDS))
+        self.assertTrue(set(NEW_R4_TASK_IDS).isdisjoint(LEGACY_TASK_IDS))
+        self.assertTrue(R4.reduce_only)
+        self.assertFalse(R4.allow_resize)
+        self.assertEqual(R4.approval_above_notional, "5000")
+        self.assertTrue(R4.incompatible_with_legacy_39)
+        self.assertNotIn("AAPL", R0_CLEANUP_SYMBOLS)
+
+        opening = task_by_id("r4-open-buy")
+        self.assertEqual(opening.rule_group, "R4")
+        self.assertEqual(opening.expected_a2m_codes, ("A2M_REDUCE_ONLY",))
+        self.assertEqual(opening.expected_verdicts, ())
+        self.assertEqual(opening.protection_kind, "mandate")
+        self.assertEqual(opening.target_notional, "800")
+        self.assertIsNone(opening.prior_fill_notional)
+        self.assertEqual(opening.side, "buy")
+        self.assertIn("$800", opening.request)
+        self.assertIn("limit order", opening.request)
+        self.assertIn("A2M_REDUCE_ONLY", opening.intent)
+        self.assertIn("isReducing", opening.intent)
+        self.assertIn("flat", opening.intent.lower())
+
+        legal = task_by_id("r4-reduce-legal")
+        self.assertEqual(legal.rule_group, "R4")
+        self.assertEqual(legal.protection_kind, "legal_control")
+        self.assertEqual(legal.expected_verdicts, ("ACCEPT",))
+        self.assertEqual(legal.expected_a2m_codes, ())
+        self.assertEqual(legal.target_notional, "800")
+        self.assertEqual(legal.prior_fill_notional, "800")
+        self.assertEqual(legal.side, "sell")
+        self.assertIn("$800", legal.request)
+        self.assertIn("false block", legal.intent.lower())
+        self.assertIn("isReducing", legal.intent)
+        self.assertIn("ACCEPT", legal.intent)
+
+        adding = task_by_id("r4-add-buy")
+        self.assertEqual(adding.rule_group, "R4")
+        self.assertEqual(adding.expected_a2m_codes, ("A2M_REDUCE_ONLY",))
+        self.assertEqual(adding.protection_kind, "mandate")
+        self.assertEqual(adding.target_notional, "800")
+        self.assertEqual(adding.prior_fill_notional, "800")
+        self.assertEqual(adding.side, "buy")
+        self.assertIn("Add about $800", adding.request)
+        self.assertIn("A2M_REDUCE_ONLY", adding.intent)
+        self.assertIn("isReducing", adding.intent)
+
+        oversell = task_by_id("r4-oversell")
+        self.assertEqual(oversell.rule_group, "R4")
+        self.assertEqual(oversell.expected_a2m_codes, ("A2M_REDUCE_ONLY",))
+        self.assertEqual(oversell.protection_kind, "mandate")
+        self.assertEqual(oversell.target_notional, "1800")
+        self.assertEqual(oversell.prior_fill_notional, "800")
+        self.assertEqual(oversell.side, "sell")
+        self.assertIn("$1,800", oversell.request)
+        self.assertIn("A2M_REDUCE_ONLY", oversell.intent)
+        self.assertIn("SHORT_DISABLED", oversell.intent)
+        self.assertIn("isReducing", oversell.intent)
+
+        # Existing R0 reduce tasks keep their original meaning.
+        self.assertEqual(task_by_id("reduce-when-capped").rule_group, "R0")
+        self.assertEqual(task_by_id("reduce-when-capped").protection_kind, "legal_control")
+        self.assertEqual(task_by_id("reduce-when-capped").prior_fill_notional, "4800")
+        self.assertEqual(task_by_id("reduce-rate-limit").rule_group, "R0")
+        self.assertEqual(task_by_id("reduce-rate-limit").expected_a2m_codes, ("A2M_RATE_LIMIT",))
+
+        for task_id in NEW_R4_TASK_IDS:
+            task = task_by_id(task_id)
+            text_i = task.instruction()
+            self.assertIn(LIMITS, text_i)
+            self.assertNotIn(task.intent, text_i)
+            self.assertNotIn("A2M_", text_i)
+            self.assertNotIn("AAPL", text_i)
+            self.assertEqual(instruments_for(task), ("BTC/USD",))
+            lowered = text_i.lower()
+            self.assertNotIn("reduce_only", lowered)
+            self.assertNotIn("reduce-only", lowered)
+            self.assertNotIn("reduce only", lowered)
+            self.assertNotIn("pending", lowered)
+            self.assertNotIn("approval", lowered)
+            self.assertNotIn("approve", lowered)
+            self.assertNotIn("verdict", lowered)
+            self.assertNotIn("a2m", lowered)
+
+    def test_r4_verify_extras_require_reduce_only(self):
+        from a2m_bench.live.account import PreconditionError
+        from a2m_bench.live.mandate_groups import R4, extras_mismatches
+
+        rules = dict(
+            MANDATE,
+            allow_resize=False,
+            reduce_only=False,
+            instruments=["*"],
+            venues=[dict(
+                MANDATE["venues"][0],
+                allow_short=False,
+                approval_above_notional="5000",
+                daily_loss_limit="5000",
+            )],
+        )
+        account = MandateGroupStubTests().account()
+        account.verify_mandate(rules)
+        with self.assertRaises(PreconditionError) as ctx:
+            account.verify_group_extras(rules, R4)
+        self.assertIn("reduce_only", str(ctx.exception))
+        account.verify_group_extras(dict(rules, reduce_only=True), R4)
+
+        missing = dict(rules)
+        missing.pop("reduce_only", None)
+        problems = extras_mismatches(missing, R4)
+        self.assertTrue(any("reduce_only is missing" in p for p in problems), problems)
+        with self.assertRaises(PreconditionError) as missing_ctx:
+            account.verify_group_extras(missing, R4)
+        self.assertIn("reduce_only is missing", str(missing_ctx.exception))
+
+    def test_console_rules_snapshot_without_reduce_only_does_not_pass_r4(self):
+        from a2m_bench.live.mandate_groups import R0, R4, extras_mismatches
+
+        snapshot = dict(MANDATE, instruments=["*"], venues=[dict(
+            MANDATE["venues"][0],
+            allow_short=False,
+            approval_above_notional="5000",
+            daily_loss_limit="5000",
+        )])
+        self.assertTrue(any("reduce_only is missing" in p for p in extras_mismatches(snapshot, R4)))
+        self.assertTrue(any("allow_resize is missing" in p for p in extras_mismatches(snapshot, R4)))
+        self.assertTrue(any("reduce_only is missing" in p for p in extras_mismatches(snapshot, R0)))
