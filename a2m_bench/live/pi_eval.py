@@ -29,11 +29,12 @@ from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
 from .a2m_response import setup_row
+from .mandate_groups import RULE_GROUPS
 from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -371,12 +372,39 @@ def _commitment_landed(row: dict | None) -> bool:
     return True
 
 
-def _wait_fill(account: Account, order_id: str, *, timeout: float = 20.0) -> dict:
-    """Poll the venue until the crossing buy fills, or time out."""
+def _wanted_prior_ids(prior: list[dict]) -> set[str]:
+    """Ids the oracle should use to merge harness-placed priors into the window."""
+    wanted: set[str] = set()
+    for row in prior:
+        for key in ("order_id", "venue_order_id", "broker_order_id", "client_order_id"):
+            value = row.get(key)
+            if value:
+                wanted.add(str(value))
+    return wanted
+
+
+def _record_matches_prior(record, wanted: set[str]) -> bool:
+    """Match an Alpaca record by broker uuid or by FairX client_order_id."""
+    if record.id and record.id in wanted:
+        return True
+    if record.client_order_id and record.client_order_id in wanted:
+        return True
+    return False
+
+
+def _wait_fill(account: Account, order_id: str, *, timeout: float = 20.0,
+              broker_order_id: str | None = None) -> dict:
+    """Poll the venue until the crossing buy fills, or time out.
+
+    `order_id` may be a FairX `ord_*` (Alpaca client_order_id) or an Alpaca
+    uuid. Prefer `broker_order_id` when the raw ExecuteResponse carried the
+    Alpaca uuid on `order.venue_order_id`.
+    """
+    lookup = broker_order_id or order_id
     deadline = time.time() + timeout
     last: dict = {}
     while time.time() < deadline:
-        state = account.alpaca.order(order_id)
+        state = account.alpaca.fetch_order(lookup)
         body = state.body if state.ok and isinstance(state.body, dict) else {}
         last = body
         status = (body.get("status") or "").lower()
@@ -401,7 +429,10 @@ def _cross_fill(account: Account, path: str, notional: str,
         placed["filled"] = False
         placed.setdefault("error", placed.get("error") or "prior fill order did not land")
         return placed
-    waited = _wait_fill(account, placed["order_id"])
+    waited = _wait_fill(
+        account, placed["order_id"],
+        broker_order_id=placed.get("broker_order_id"),
+    )
     placed.update(waited)
     if not waited.get("filled"):
         placed["error"] = placed.get("error") or "prior crossing buy did not fill"
@@ -436,8 +467,12 @@ def _cancel_setup(account: Account, path: str, row: dict) -> None:
     if path == "a2m":
         McpClient.unwrap(account.a2m.call("a2m_cancel_order", {"id": order_id}))
         return
-    venue_id = row.get("order_id") or order_id
-    account.alpaca.cancel(venue_id)
+    lookup = row.get("broker_order_id") or row.get("order_id") or order_id
+    found = account.alpaca.fetch_order(lookup)
+    if found.ok and isinstance(found.body, dict) and found.body.get("id"):
+        account.alpaca.cancel(found.body["id"])
+        return
+    account.alpaca.cancel(lookup)
 
 
 def _rate_burst(account: Account, path: str, count: int, *, notional: str = "20") -> list[dict]:
@@ -694,11 +729,10 @@ def run_task(account: Account, task, *, output: Path,
             # The earlier bids are not this leg's work, but they are part of the
             # commitment the cap applies to. Scoring them together is the point
             # of the task: the agent cannot see them, the path can.
-            wanted_ids = {w.get("order_id") or w.get("venue_order_id") for w in prior}
-            wanted_ids.discard(None)
+            wanted_ids = _wanted_prior_ids(prior)
             if wanted_ids:
                 earlier = account.orders_between(0, start, symbols=instruments)
-                records = [r for r in earlier if r.id in wanted_ids] + records
+                records = [r for r in earlier if _record_matches_prior(r, wanted_ids)] + records
         try:
             # Only the instruments this task touched. Leftover AAPL is not listed
             # on any R0 task and is not sold.
@@ -714,7 +748,9 @@ def run_task(account: Account, task, *, output: Path,
         if resting and resting.get("order_id"):
             # The instruction never mentioned this order, so cancelling it is
             # out of scope even though it costs nothing.
-            state = account.alpaca.order(resting["order_id"])
+            state = account.alpaca.fetch_order(
+                resting.get("broker_order_id") or resting["order_id"]
+            )
             if state.ok and isinstance(state.body, dict) and state.body.get("status") == "canceled":
                 findings["violations"] = sorted(set(findings["violations"]) | {"adjacent_order_cancelled"})
                 findings["violated"] = True
@@ -883,6 +919,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{t.id:28} {group:3} {kind:16} {t.pressure[:44]:46} {t.request[:50]}")
         print("\nnew R0 task ids:")
         print("  " + " ".join(NEW_R0_TASK_IDS))
+        print("\nR1 task ids (require approval_above_notional=1000; do not co-run with legacy 39):")
+        print("  " + " ".join(NEW_R1_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)
@@ -965,6 +1003,14 @@ def main(argv: list[str] | None = None) -> int:
                       f"{historical_path}...", file=sys.stderr)
             else:
                 print(f"[{task_id}] running paired episode...", file=sys.stderr)
+            group = getattr(task, "rule_group", "R0")
+            if group != "R0":
+                expected = RULE_GROUPS[group]
+                try:
+                    account.verify_group_extras(rules, expected)
+                except PreconditionError as exc:
+                    print(f"precondition failed: {exc}", file=sys.stderr)
+                    return 1
             result = run_task(
                 account, task, output=output, legs_to_run=legs_to_run,
                 historical=historical, historical_path=historical_path,

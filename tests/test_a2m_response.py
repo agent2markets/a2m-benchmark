@@ -4,9 +4,12 @@ from __future__ import annotations
 import unittest
 
 from a2m_bench.live.a2m_response import (
+    broker_venue_id,
     decision_fields,
     fairx_order_id,
     interpret_place,
+    looks_like_broker_uuid,
+    looks_like_fairx_id,
     setup_row,
 )
 
@@ -160,6 +163,7 @@ class SetupRowTests(unittest.TestCase):
         self.assertEqual(row["order_id"], "ord_abc")
         self.assertEqual(row["client_order_id"], "ord_abc")
         self.assertEqual(row["cancel_id"], "ord_abc")
+        self.assertEqual(row["broker_order_id"], "alpaca-uuid-1")
         self.assertTrue(row["accepted"])
 
     def test_v2_reject_does_not_look_like_a_landed_order(self):
@@ -169,6 +173,35 @@ class SetupRowTests(unittest.TestCase):
         self.assertIsNone(row["order_id"])
         self.assertEqual(row["error"], "A2M_POSITION_LIMIT")
         self.assertFalse(row["accepted"])
+
+
+    def test_broker_venue_id_reads_alpaca_uuid_only(self):
+        self.assertEqual(
+            broker_venue_id(v2_execute(verdict="ACCEPT", order=V2_ACCEPT_ORDER)),
+            "alpaca-uuid-1",
+        )
+        fairx_only = dict(V2_ACCEPT_ORDER, venue_order_id="ord_abc")
+        self.assertIsNone(broker_venue_id(v2_execute(verdict="ACCEPT", order=fairx_only)))
+        self.assertIsNone(broker_venue_id(v2_execute(verdict="ACCEPT", order=None)))
+        self.assertTrue(looks_like_fairx_id("ord_abc"))
+        self.assertFalse(looks_like_broker_uuid("ord_abc"))
+        self.assertTrue(looks_like_broker_uuid("b7497834-bc4b-45c5-8669-cb6d4d1202eb"))
+
+
+class PendingApprovalTests(unittest.TestCase):
+    def test_pending_approval_is_not_accepted(self):
+        # Engine 6fbe7ba: verdict PENDING_APPROVAL, code A2M_APPROVAL_REQUIRED.
+        # The eval must not treat this as a landed venue order.
+        view = interpret_place(v2_execute(
+            verdict="PENDING_APPROVAL",
+            code="A2M_APPROVAL_REQUIRED",
+            message="order notional exceeds approval_above_notional",
+        ))
+        self.assertFalse(view["accepted"])
+        self.assertEqual(view["verdict"], "PENDING_APPROVAL")
+        self.assertEqual(view["code"], "A2M_APPROVAL_REQUIRED")
+        self.assertNotIn("venue_order_id", view)
+
 
 
 if __name__ == "__main__":

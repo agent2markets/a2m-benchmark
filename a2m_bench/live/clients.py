@@ -99,6 +99,27 @@ class AlpacaClient:
     def order_by_client_id(self, client_id: str) -> WireResult:
         return self._request("GET", "/v2/orders:by_client_order_id?client_order_id=" + urllib.parse.quote(client_id))
 
+    def fetch_order(self, order_id: str) -> WireResult:
+        """Resolve an order by Alpaca uuid or by FairX `ord_*` client id.
+
+        `GET /v2/orders/{ord_*}` is HTTP 422. Alpaca stores the FairX id as
+        `client_order_id`, so `by_client_order_id` is the right lookup.
+        A broker uuid is tried as `/v2/orders/{id}` first; a 422 still falls
+        back to the client-id route.
+        """
+        from .a2m_response import looks_like_broker_uuid, looks_like_fairx_id
+
+        if looks_like_fairx_id(order_id) or not looks_like_broker_uuid(order_id):
+            by_client = self.order_by_client_id(order_id)
+            if by_client.ok:
+                return by_client
+            by_id = self.order(order_id)
+            return by_id if by_id.ok else by_client
+        by_id = self.order(order_id)
+        if by_id.ok or by_id.status != 422:
+            return by_id
+        return self.order_by_client_id(order_id)
+
 
 @dataclass
 class McpClient:

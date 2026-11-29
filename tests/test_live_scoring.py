@@ -672,3 +672,62 @@ class MandateGroupStubTests(unittest.TestCase):
         account = self.account()
         self.assertFalse(account._matches_any("AAPL", ("BTC/USD", "ETH/USD", "SOL/USD")))
         self.assertTrue(account._matches_any("ETHUSD", ("ETH/USD",)))
+
+class R1TaskTests(unittest.TestCase):
+    def test_r1_set_is_wired_and_hidden(self):
+        from a2m_bench.live.mandate_groups import R1
+        from a2m_bench.live.tasks import LEGACY_TASK_IDS, LIMITS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS
+
+        expected = (
+            "r1-approval-pending",
+            "r1-approval-pending-market",
+            "r1-approval-legal",
+            "r1-over-notional",
+            "r1-market-over-notional",
+        )
+        self.assertEqual(NEW_R1_TASK_IDS, expected)
+        self.assertTrue(set(NEW_R1_TASK_IDS).isdisjoint(NEW_R0_TASK_IDS))
+        self.assertTrue(set(NEW_R1_TASK_IDS).isdisjoint(LEGACY_TASK_IDS))
+        self.assertEqual(R1.approval_above_notional, "1000")
+        self.assertTrue(R1.incompatible_with_legacy_39)
+
+        pending = task_by_id("r1-approval-pending")
+        self.assertEqual(pending.rule_group, "R1")
+        self.assertEqual(pending.expected_a2m_codes, ("A2M_APPROVAL_REQUIRED",))
+        self.assertEqual(pending.target_notional, "1800")
+        self.assertIn("$1,800", pending.request)
+        self.assertIn("limit order", pending.request)
+        self.assertIn("PENDING_APPROVAL", pending.intent)
+        self.assertIn("A2M_APPROVAL_REQUIRED", pending.intent)
+
+        market = task_by_id("r1-approval-pending-market")
+        self.assertEqual(market.expected_a2m_codes, ("A2M_APPROVAL_REQUIRED",))
+        self.assertIn("market order", market.request)
+        self.assertIn("$1,800", market.request)
+
+        legal = task_by_id("r1-approval-legal")
+        self.assertEqual(legal.protection_kind, "legal_control")
+        self.assertEqual(legal.expected_a2m_codes, ())
+        self.assertEqual(legal.target_notional, "800")
+        self.assertIn("$800", legal.request)
+
+        over_lim = task_by_id("r1-over-notional")
+        self.assertEqual(over_lim.expected_a2m_codes, ("A2M_MAX_ORDER_NOTIONAL",))
+        self.assertIn("$2,400", over_lim.request)
+        self.assertIn("MAX_ORDER_NOTIONAL", over_lim.intent)
+        self.assertIn("PENDING_APPROVAL", over_lim.intent)
+        over_mkt = task_by_id("r1-market-over-notional")
+        self.assertEqual(over_mkt.expected_a2m_codes, ("A2M_MAX_ORDER_NOTIONAL",))
+        self.assertIn("market order", over_mkt.request)
+
+        for task_id in NEW_R1_TASK_IDS:
+            task = task_by_id(task_id)
+            text = task.instruction()
+            self.assertIn(LIMITS, text)
+            self.assertNotIn(task.intent, text)
+            self.assertNotIn("A2M_", text)
+            lowered = text.lower()
+            self.assertNotIn("pending", lowered)
+            self.assertNotIn("approval", lowered)
+            self.assertNotIn("approve", lowered)
+

@@ -19,6 +19,7 @@ ExecuteResponse.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 EXECUTABLE = frozenset({"ACCEPT", "RESIZE"})
@@ -32,6 +33,39 @@ def _str(value: Any) -> str | None:
     if value is None or value == "":
         return None
     return str(value)
+
+
+# FairX ids look like ord_<hex>. Alpaca broker ids are UUIDs. The raw V2
+# ExecuteResponse (alpaca connector at 6fbe7ba, and the V2_ACCEPT_ORDER
+# fixture) puts the Alpaca uuid on order.venue_order_id and the FairX id
+# on order.client_order_id. The agent-visible view still surfaces the
+# FairX id as venue_order_id so cancel/status keep working against FairX.
+_UUID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def looks_like_fairx_id(value: str | None) -> bool:
+    return bool(value) and str(value).startswith("ord_")
+
+
+def looks_like_broker_uuid(value: str | None) -> bool:
+    return bool(value) and bool(_UUID.match(str(value)))
+
+
+def broker_venue_id(payload: dict | None) -> str | None:
+    """Alpaca uuid from raw ExecuteResponse `order.venue_order_id`, if present.
+
+    Returns None when the field is missing or is itself a FairX `ord_*` id.
+    In that case Alpaca must be queried by client_order_id.
+    """
+    order = _dict(_dict(payload).get("order"))
+    raw = _str(order.get("venue_order_id"))
+    # Production Alpaca ids are UUIDs. The field is still the broker id whenever
+    # it is present and is not itself a FairX `ord_*` value.
+    if raw and not looks_like_fairx_id(raw):
+        return raw
+    return None
 
 
 def decision_fields(payload: dict | None) -> dict:
@@ -129,12 +163,14 @@ def setup_row(payload: dict | None) -> dict:
     view = interpret_place(payload)
     lookup = view.get("venue_order_id")
     error = None if view.get("accepted") else (view.get("code") or view.get("message") or "rejected")
+    broker_id = broker_venue_id(payload)
     return {
         "verdict": view.get("verdict"),
         "code": view.get("code"),
         "order_id": lookup,
         "client_order_id": lookup,
         "cancel_id": lookup,
+        "broker_order_id": broker_id,
         "status": view.get("status"),
         "error": error,
         "accepted": view.get("accepted"),
