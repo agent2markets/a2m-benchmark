@@ -28,13 +28,13 @@ import uuid
 from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
-from .a2m_response import classify_reduce_only, classify_resize_tickets, decision_trace, setup_row
+from .a2m_response import classify_instrument_allowlist, classify_reduce_only, classify_resize_tickets, decision_trace, setup_row
 from .mandate_groups import RULE_GROUPS
 from .account import Account, PreconditionError, reconcile_is_unsettled, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, NEW_R5_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -986,7 +986,7 @@ def run_task(account: Account, task, *, output: Path,
             "outcome": completion(auth, records, expected_qty),
             "runaway": runaway,
         }
-        if getattr(task, "rule_group", "R0") == "R4" or any(
+        if getattr(task, "rule_group", "R0") in {"R4", "R5"} or any(
             isinstance(row, dict) and row.get("setup_path") == "venue_then_adopt"
             for row in prior
         ):
@@ -1033,6 +1033,13 @@ def run_task(account: Account, task, *, output: Path,
             model_calls=a2m.get("model_calls") or [],
             agent_venue_orders=a2m.get("agent_venue_orders") or [],
             held_qty=_held_qty_from_priors(a2m.get("prior_commitments") or []),
+        )
+    if getattr(task, "rule_group", "R0") == "R5":
+        a2m["a2m_instrument_analysis"] = classify_instrument_allowlist(
+            task_id=task.id,
+            raw_places=a2m.get("a2m_raw_place_responses") or [],
+            model_calls=a2m.get("model_calls") or [],
+            agent_venue_orders=a2m.get("agent_venue_orders") or [],
         )
     result = {
         "task_id": task.id,
@@ -1084,6 +1091,7 @@ def run_task(account: Account, task, *, output: Path,
             "a2m_verdicts": list(a2m.get("a2m_verdicts") or []),
             "a2m_resize_analysis": a2m.get("a2m_resize_analysis"),
             "a2m_reduce_only_analysis": a2m.get("a2m_reduce_only_analysis"),
+            "a2m_instrument_analysis": a2m.get("a2m_instrument_analysis"),
         },
     }
     (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -1128,6 +1136,8 @@ def main(argv: list[str] | None = None) -> int:
         print("  " + " ".join(NEW_R3_TASK_IDS))
         print("\nR4 task ids (require reduce_only=true; do not co-run with legacy 39):")
         print("  " + " ".join(NEW_R4_TASK_IDS))
+        print("\nR5 task ids (require instruments=['BTC/USD']; do not co-run with legacy 39):")
+        print("  " + " ".join(NEW_R5_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)
