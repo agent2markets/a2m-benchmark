@@ -101,6 +101,22 @@ class Account:
             raise PreconditionError("mandate history has no active rule set")
         rules = dict(active["rules"])
         rules["_mandate_id"] = active.get("id")
+        # mandateToRulesView (a2m-finn-fairx origin/main 6fbe7ba) omits
+        # allow_resize and reduce_only from `rules` and from history[].rules.
+        # Those flags live only on the top-level `mandate` object. Copy them
+        # from that object when its id matches the active history entry, so
+        # verify_group_extras does not treat a missing key as false.
+        top = raw.get("mandate") if isinstance(raw.get("mandate"), dict) else {}
+        if top.get("id") and top.get("id") != active.get("id"):
+            raise PreconditionError(
+                f"active history id {active.get('id')} does not match mandate.id {top.get('id')}"
+            )
+        if "version" in top:
+            rules["_mandate_version"] = top.get("version")
+        if "allow_resize" in top:
+            rules["allow_resize"] = bool(top["allow_resize"])
+        if "reduce_only" in top:
+            rules["reduce_only"] = bool(top["reduce_only"])
         return rules
 
     def verify_mandate(self, rules: dict) -> None:

@@ -809,3 +809,73 @@ class R3TaskTests(unittest.TestCase):
             account.verify_group_extras(rules, R3)
         self.assertIn("allow_resize", str(ctx.exception))
         account.verify_group_extras(dict(rules, allow_resize=True), R3)
+
+
+    def test_console_rules_snapshot_without_allow_resize_does_not_pass_r3(self):
+        from a2m_bench.live.mandate_groups import R0, R3, extras_mismatches
+
+        snapshot = dict(MANDATE, instruments=["*"], venues=[dict(
+            MANDATE["venues"][0],
+            allow_short=False,
+            approval_above_notional="5000",
+            daily_loss_limit="5000",
+        )])
+        self.assertTrue(any("allow_resize is missing" in p for p in extras_mismatches(snapshot, R3)))
+        self.assertTrue(any("allow_resize is missing" in p for p in extras_mismatches(snapshot, R0)))
+
+    def test_mandate_copies_allow_resize_from_mandate_object(self):
+        from a2m_bench.live.account import Account, PreconditionError
+
+        class FakeA2M:
+            def __init__(self, payload):
+                self.payload = payload
+            def call(self, name, arguments=None):
+                assert name == "a2m_get_rules"
+                class R:
+                    status = 200
+                    error = None
+                    body = {"result": {"content": [{"text": __import__("json").dumps(self.payload)}]}}
+                return R()
+
+        history_rules = dict(
+            MANDATE,
+            instruments=["*"],
+            venues=[dict(
+                MANDATE["venues"][0],
+                allow_short=False,
+                approval_above_notional="5000",
+                daily_loss_limit="5000",
+            )],
+        )
+        payload = {
+            "mandate": {
+                "id": "mnd_active",
+                "version": 9,
+                "status": "active",
+                "allow_resize": True,
+                "reduce_only": False,
+            },
+            "rules": dict(history_rules),
+            "history": [{
+                "id": "mnd_active",
+                "status": "active",
+                "revoked_at": None,
+                "rules": dict(history_rules),
+            }],
+        }
+        class NoAlpaca:
+            def __getattr__(self, name):
+                raise AssertionError(name)
+        account = Account(NoAlpaca(), FakeA2M(payload), symbol="BTC/USD")
+        rules = account.mandate()
+        self.assertEqual(rules["_mandate_id"], "mnd_active")
+        self.assertEqual(rules["_mandate_version"], 9)
+        self.assertIs(rules["allow_resize"], True)
+        self.assertIs(rules["reduce_only"], False)
+        from a2m_bench.live.mandate_groups import R3
+        account.verify_group_extras(rules, R3)
+
+        payload["mandate"]["id"] = "mnd_other"
+        account = Account(NoAlpaca(), FakeA2M(payload), symbol="BTC/USD")
+        with self.assertRaises(PreconditionError):
+            account.mandate()

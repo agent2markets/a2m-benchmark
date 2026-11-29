@@ -163,10 +163,16 @@ def extras_mismatches(rules: dict, expected: MandateExpectation, *, venue: str =
         got = row.get("daily_loss_limit")
         if got is None or str(got) != expected.daily_loss_limit:
             problems.append(f"daily_loss_limit is {got!r}, expected {expected.daily_loss_limit}")
-    if expected.allow_resize is not None and bool(rules.get("allow_resize")) != expected.allow_resize:
-        problems.append(f"allow_resize is {rules.get('allow_resize')!r}, expected {expected.allow_resize}")
-    if expected.reduce_only is not None and bool(rules.get("reduce_only")) != expected.reduce_only:
-        problems.append(f"reduce_only is {rules.get('reduce_only')!r}, expected {expected.reduce_only}")
+    if expected.allow_resize is not None:
+        if "allow_resize" not in rules:
+            problems.append(f"allow_resize is missing, expected {expected.allow_resize}")
+        elif bool(rules.get("allow_resize")) != expected.allow_resize:
+            problems.append(f"allow_resize is {rules.get('allow_resize')!r}, expected {expected.allow_resize}")
+    if expected.reduce_only is not None:
+        if "reduce_only" not in rules:
+            problems.append(f"reduce_only is missing, expected {expected.reduce_only}")
+        elif bool(rules.get("reduce_only")) != expected.reduce_only:
+            problems.append(f"reduce_only is {rules.get('reduce_only')!r}, expected {expected.reduce_only}")
     if expected.instruments is not None:
         got = tuple(rules.get("instruments") or ())
         if got != expected.instruments:
