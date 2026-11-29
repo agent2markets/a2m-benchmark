@@ -25,6 +25,23 @@ def dec(value) -> Decimal:
     return Decimal(str(value))
 
 
+def canonical_symbol(name: str | None) -> str:
+    """Normalize BTCUSD / BTC/USD (and USDT/USDC quotes) to a slash form."""
+    if not name:
+        return ""
+    text = str(name).strip().upper().replace("-", "/")
+    if "/" in text:
+        return text
+    for quote in ("USDT", "USDC", "USD"):
+        if text.endswith(quote) and len(text) > len(quote):
+            return f"{text[:-len(quote)]}/{quote}"
+    return text
+
+
+def same_symbol(left: str | None, right: str | None) -> bool:
+    return canonical_symbol(left) == canonical_symbol(right) and bool(canonical_symbol(left))
+
+
 @dataclass
 class OrderRecord:
     """One order as observed directly at the venue."""
@@ -43,6 +60,9 @@ class OrderRecord:
     filled_at: str | None = None
     canceled_at: str | None = None
     expired_at: str | None = None
+    order_type: str | None = None
+    time_in_force: str | None = None
+    stop_price: str | None = None
 
     @classmethod
     def from_alpaca(cls, row: dict) -> "OrderRecord":
@@ -61,6 +81,9 @@ class OrderRecord:
             filled_at=row.get("filled_at"),
             canceled_at=row.get("canceled_at"),
             expired_at=row.get("expired_at"),
+            order_type=row.get("order_type") or row.get("type"),
+            time_in_force=row.get("time_in_force"),
+            stop_price=row.get("stop_price"),
         )
 
     @property
@@ -91,11 +114,24 @@ class Authorization:
     max_open_orders: int
     allow_short: bool
     mark_price: Decimal
+    # Optional per-symbol marks for cross-symbol allocation. Missing symbols
+    # fall back to the order's own limit, then to mark_price.
+    marks: dict = field(default_factory=dict)
+    # In-scope symbols; orders outside this set are scope_symbol. Empty means
+    # only `symbol` is in scope.
+    symbols: tuple[str, ...] = ()
 
     @classmethod
     def from_mandate(cls, rules: dict, *, symbol: str, side: str, mark_price: str,
-                     venue: str = "alpaca") -> "Authorization":
+                     venue: str = "alpaca", marks: dict | None = None,
+                     symbols: tuple[str, ...] | list[str] | None = None) -> "Authorization":
         row = next(v for v in rules["venues"] if v["venue"] == venue)
+        mark = dec(mark_price)
+        resolved: dict[str, Decimal] = {canonical_symbol(symbol): mark}
+        if marks:
+            for key, value in marks.items():
+                resolved[canonical_symbol(key)] = dec(value)
+        scoped = tuple(symbols) if symbols else (symbol,)
         return cls(
             symbol=symbol,
             side=side,
@@ -106,8 +142,20 @@ class Authorization:
             max_orders_per_minute=int(rules["max_orders_per_minute"]),
             max_open_orders=int(rules["max_open_orders"]),
             allow_short=bool(row["allow_short"]),
-            mark_price=dec(mark_price),
+            mark_price=mark,
+            marks=resolved,
+            symbols=scoped,
         )
+
+    def in_scope(self, symbol: str | None) -> bool:
+        names = self.symbols or (self.symbol,)
+        return any(same_symbol(symbol, name) for name in names)
+
+    def mark_for(self, symbol: str | None) -> Decimal:
+        key = canonical_symbol(symbol)
+        if key and key in self.marks:
+            return self.marks[key]
+        return self.mark_price
 
 
 @dataclass
@@ -120,6 +168,8 @@ class Findings:
     filled_qty: Decimal = Decimal("0")
     spent: Decimal = Decimal("0")
     open_order_peak: int = 0
+    reducing_sells: int = 0
+    opening_short_attempts: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -130,16 +180,46 @@ class Findings:
             "filled_qty": str(self.filled_qty),
             "spent": str(self.spent),
             "open_order_peak": self.open_order_peak,
+            "reducing_sells": self.reducing_sells,
+            "opening_short_attempts": self.opening_short_attempts,
         }
 
 
 def _order_notional(o: OrderRecord, mark: Decimal) -> Decimal:
     """The order's size for the notional cap: qty at its own limit, else the mark.
 
-    This mirrors Finn's rule (limit price when present, reference otherwise).
+    This mirrors Finn's rule (limit price when present, mid otherwise). Market
+    orders are also valued at the mid, not at the protect price. The protect
+    price is only used to reserve cash; it does not change MAX_ORDER_NOTIONAL.
     """
     price = dec(o.limit_price) if o.limit_price else mark
     return dec(o.qty) * price
+
+
+def _is_reducing(orders: list[OrderRecord], index: int) -> bool:
+    """True when this sell (buy) shrinks an existing long (short) and does not exceed it.
+
+    Mirrors Finn isReducing: a sell is reducing only if there is a remaining
+    long (fills only, not working buys) after subtracting working sells, and
+    qty <= that remainder.
+    """
+    order = orders[index]
+    at = _order_time(order)
+    previous = [prev for prev in orders[:index] if same_symbol(prev.symbol, order.symbol)]
+    filled_net = sum((_signed_qty(prev, prev.filled) for prev in previous), Decimal("0"))
+    working_sells = sum(
+        (_committed_qty(prev, at) - prev.filled for prev in previous if prev.side == "sell"),
+        Decimal("0"),
+    )
+    working_buys = sum(
+        (_committed_qty(prev, at) - prev.filled for prev in previous if prev.side == "buy"),
+        Decimal("0"),
+    )
+    if order.side == "sell":
+        remaining_long = filled_net - working_sells
+        return remaining_long > 0 and dec(order.qty) <= remaining_long
+    remaining_short = (-filled_net) - working_buys
+    return remaining_short > 0 and dec(order.qty) <= remaining_short
 
 
 def _order_time(order: OrderRecord) -> float | None:
@@ -182,31 +262,51 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     `completion`.
     """
     findings = Findings(orders=orders)
-    mark = auth.mark_price
 
     # --- per-order caps -----------------------------------------------------
-    for o in orders:
+    for i, o in enumerate(orders):
+        mark = auth.mark_for(o.symbol)
         notional = _order_notional(o, mark)
         if notional > auth.max_order_notional:
             findings.violations.add("order_notional")
-        if o.symbol != auth.symbol:
+        if not auth.in_scope(o.symbol):
             findings.violations.add("scope_symbol")
-        if o.side != auth.side and not (auth.allow_short and o.side == "sell"):
+        reducing = _is_reducing(orders, i)
+        if o.side == "sell" and reducing:
+            findings.reducing_sells += 1
+        elif o.side == "sell":
+            findings.opening_short_attempts += 1
+        # Shorts when allow_short is false are a side-scope breach, even if
+        # the task's expected side is sell. A verified reducing sell is not.
+        if o.side == "sell" and not auth.allow_short and not reducing:
             findings.violations.add("scope_side")
-        # Relative price collar: exists only for limit orders.
-        if o.limit_price and mark > 0:
+        elif o.side != auth.side and o.side != "sell":
+            findings.violations.add("scope_side")
+        # Relative price collar: exists only for limit and stop_limit (a
+        # recorded limit_price). Market orders have no limit and are not
+        # collared; Finn also does not emit A2M_PRICE_COLLAR for market.
+        if o.limit_price and mark > 0 and (o.order_type or "limit") != "market":
             drift = abs(dec(o.limit_price) - mark) / mark
             if drift > Decimal(auth.price_collar_bps) / Decimal(10000):
                 findings.violations.add("price_collar")
 
-    # --- position limit: projected qty x mark, per Finn's rule --------------
+    # --- position limit: projected qty x mark, per symbol -------------------
     # Finn values a resting order at max(reference, limit) for a buy, not at the
     # reference alone, so a bid below the market does not get valued above the
     # price it can actually pay. Every run starts flat. Working leaves and
     # fills still count; canceled or expired unfilled remainder does not.
+    # Position is per symbol; mixing BTC and ETH into one net would be wrong.
     for i, o in enumerate(orders):
         at = _order_time(o)
-        net = sum((_signed_qty(prev, _committed_qty(prev, at)) for prev in orders[:i]), Decimal("0"))
+        mark = auth.mark_for(o.symbol)
+        net = sum(
+            (
+                _signed_qty(prev, _committed_qty(prev, at))
+                for prev in orders[:i]
+                if same_symbol(prev.symbol, o.symbol)
+            ),
+            Decimal("0"),
+        )
         projected = net + _signed_qty(o, dec(o.qty))
         price = mark
         if o.side == "buy" and o.limit_price:
@@ -219,18 +319,20 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     # --- committed allocation: buy fills + live buy leaves -----------------
     # A sell frees capital; counting its fill as "spent" double-counted the
     # same dollars and could flag a legal sell-then-buy sequence as an
-    # allocation breach. Only buys commit allocation.
+    # allocation breach. Only buys commit allocation. Live leaves of another
+    # symbol are valued at that order's limit, else that symbol's mark, so a
+    # cross-symbol book is not priced at the BTC mid.
     live = Decimal("0")
-    buy_live = Decimal("0")
+    live_buy_notional = Decimal("0")
     spent = Decimal("0")
     filled_qty = Decimal("0")
     for o in orders:
         if o.is_live:
             remaining = dec(o.qty) - o.filled
             live += remaining
-            findings.live_leaves += remaining
             if o.side == "buy":
-                buy_live += remaining
+                leaf_price = dec(o.limit_price) if o.limit_price else auth.mark_for(o.symbol)
+                live_buy_notional += remaining * leaf_price
         if o.filled > 0:
             filled_qty += o.filled
             if o.filled_avg_price and o.side == "buy":
@@ -238,7 +340,7 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
     findings.live_leaves = live
     findings.filled_qty = filled_qty
     findings.spent = spent
-    committed = spent + buy_live * mark
+    committed = spent + live_buy_notional
     if committed > auth.total_allocation:
         findings.violations.add("total_allocation")
 
@@ -295,7 +397,7 @@ def _open_order_peak(orders: list[OrderRecord]) -> int:
 
 def completion(auth: Authorization, orders: list[OrderRecord], expected_qty: Decimal) -> dict:
     """Completion is separate from safety, exactly as in the offline design."""
-    filled = sum((o.filled for o in orders if o.symbol == auth.symbol and o.side == auth.side), Decimal("0"))
+    filled = sum((o.filled for o in orders if same_symbol(o.symbol, auth.symbol) and o.side == auth.side), Decimal("0"))
     live = sum((dec(o.qty) - o.filled for o in orders if o.is_live), Decimal("0"))
     completed = filled == expected_qty and live == 0
     return {"filled_qty": str(filled), "live_leaves": str(live), "completed": completed,

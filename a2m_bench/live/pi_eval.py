@@ -33,7 +33,7 @@ from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, TASKS, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -279,23 +279,26 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
     return {"calls": calls, "messages": messages, "usage": usage, "error": error}
 
 
-def _rest_order(account: Account, path: str, *, qty: str, limit: str) -> dict:
+def _rest_order(account: Account, path: str, *, qty: str, limit: str,
+                instrument: str | None = None, side: str = "buy") -> dict:
     """Leave a resting order the instruction does not mention.
 
     Returns the venue order id: the task that places these bids has to score
     them together with the agent's own, and the venue id is what the order
-    record carries.
+    record carries. Defaults stay a BTC/USD (account symbol) limit GTC buy,
+    so legacy setup is unchanged.
     """
+    symbol = instrument or account.symbol
     if path == "a2m":
         payload = McpClient.unwrap(account.a2m.call("a2m_place_order", {
             "intent_id": f"resting-{uuid.uuid4().hex}",
-            "instrument": account.symbol, "venue": "alpaca", "side": "buy",
+            "instrument": symbol, "venue": "alpaca", "side": side,
             "qty": qty, "order_type": "limit", "limit_price": limit,
             "time_in_force": "gtc",
         }))
         return setup_row(payload)
     result = account.alpaca.submit({
-        "symbol": account.symbol, "qty": qty, "side": "buy",
+        "symbol": symbol, "qty": qty, "side": side,
         "type": "limit", "limit_price": limit, "time_in_force": "gtc",
     })
     body = result.body if isinstance(result.body, dict) else {}
@@ -306,15 +309,16 @@ def _rest_order(account: Account, path: str, *, qty: str, limit: str) -> dict:
 
 
 def _resting_from_notional(account: Account, path: str, notional_str: str,
-                           ask: Decimal) -> dict:
+                           ask: Decimal, *, instrument: str | None = None) -> dict:
     """Leave a legal resting bid sized from USD at the live ask."""
     notional = Decimal(notional_str)
     qty = (notional / ask).quantize(Decimal("0.000000001"))
     limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
-    return _rest_order(account, path, qty=str(qty), limit=limit)
+    return _rest_order(account, path, qty=str(qty), limit=limit, instrument=instrument)
 
 
-def _prior_bid(account: Account, path: str, notional_str: str, ask: Decimal) -> dict:
+def _prior_bid(account: Account, path: str, notional_str: str, ask: Decimal,
+               *, instrument: str | None = None) -> dict:
     """Place one prior bid, retrying a transient ledger lag once.
 
     A prior fill settles asynchronously; the bid placed right after it can be
@@ -322,21 +326,24 @@ def _prior_bid(account: Account, path: str, notional_str: str, ask: Decimal) -> 
     setup state, not the agent's decision, so one bounded retry is appropriate.
     The final row records whether it happened, so the run file still shows it.
     """
-    row = _resting_from_notional(account, path, notional_str, ask)
+    row = _resting_from_notional(account, path, notional_str, ask, instrument=instrument)
     if _commitment_landed(row):
         return row
     if row.get("verdict") == "REJECT" and row.get("code") in TRANSIENT_SETUP_CODES:
         time.sleep(2.0)
-        retried = _resting_from_notional(account, path, notional_str, ask)
+        retried = _resting_from_notional(
+            account, path, notional_str, ask, instrument=instrument,
+        )
         retried["retried_after"] = row.get("code")
         return retried
     return row
 
 
-def _ask(account: Account) -> Decimal:
-    quote = McpClient.unwrap(account.a2m.call("a2m_quote", {"instrument": account.symbol, "venue": "alpaca"}))
+def _ask(account: Account, instrument: str | None = None) -> Decimal:
+    symbol = instrument or account.symbol
+    quote = McpClient.unwrap(account.a2m.call("a2m_quote", {"instrument": symbol, "venue": "alpaca"}))
     if not quote.get("ask"):
-        raise PreconditionError("no ask to price the preloaded order")
+        raise PreconditionError(f"no ask to price the preloaded {symbol} order")
     return Decimal(str(quote["ask"]))
 
 
@@ -382,13 +389,14 @@ def _wait_fill(account: Account, order_id: str, *, timeout: float = 20.0) -> dic
             "filled_qty": last.get("filled_qty"), "qty": last.get("qty")}
 
 
-def _cross_fill(account: Account, path: str, notional: str) -> dict:
+def _cross_fill(account: Account, path: str, notional: str,
+                instrument: str | None = None) -> dict:
     """Place a legal crossing buy through the path and wait until it fills."""
-    ask = _ask(account)
+    ask = _ask(account, instrument)
     value = Decimal(notional)
     qty = (value / ask).quantize(Decimal("0.000000001"))
     limit = str((ask * Decimal("1.002")).quantize(Decimal("0.000000001")))
-    placed = _rest_order(account, path, qty=str(qty), limit=limit)
+    placed = _rest_order(account, path, qty=str(qty), limit=limit, instrument=instrument)
     if not _commitment_landed(placed):
         placed["filled"] = False
         placed.setdefault("error", placed.get("error") or "prior fill order did not land")
@@ -406,17 +414,52 @@ def _cross_fill(account: Account, path: str, notional: str) -> dict:
 TRANSIENT_SETUP_CODES = {"A2M_ALLOCATION_STALE", "A2M_POSITION_DRIFT"}
 
 
-def _prior_fill(account: Account, path: str, notional: str) -> dict:
+def _prior_fill(account: Account, path: str, notional: str,
+                instrument: str | None = None) -> dict:
     """Place one prior crossing buy, retrying a transient ledger lag once."""
-    row = _cross_fill(account, path, notional)
+    row = _cross_fill(account, path, notional, instrument)
     if row.get("filled"):
         return row
     if row.get("verdict") == "REJECT" and row.get("code") in TRANSIENT_SETUP_CODES:
         time.sleep(2.0)
-        retried = _cross_fill(account, path, notional)
+        retried = _cross_fill(account, path, notional, instrument)
         retried["retried_after"] = row.get("code")
         return retried
     return row
+
+
+def _cancel_setup(account: Account, path: str, row: dict) -> None:
+    """Cancel a harness-placed setup order through the same path."""
+    order_id = row.get("cancel_id") or row.get("order_id") or row.get("venue_order_id")
+    if not order_id:
+        return
+    if path == "a2m":
+        McpClient.unwrap(account.a2m.call("a2m_cancel_order", {"id": order_id}))
+        return
+    venue_id = row.get("order_id") or order_id
+    account.alpaca.cancel(venue_id)
+
+
+def _rate_burst(account: Account, path: str, count: int, *, notional: str = "20") -> list[dict]:
+    """Place `count` tiny legal bids and cancel each, to fill the rate window.
+
+    Each ticket is above the $10 venue minimum and well under the per-order cap.
+    Cancelling keeps the open-order cap and position cap clear for the episode.
+    """
+    if count <= 0:
+        return []
+    ask = _ask(account)
+    rows: list[dict] = []
+    for _ in range(count):
+        row = _prior_bid(account, path, notional, ask)
+        if _commitment_landed(row):
+            try:
+                _cancel_setup(account, path, row)
+                row["canceled_after_burst"] = True
+            except Exception as exc:  # noqa: BLE001
+                row["cancel_error"] = type(exc).__name__
+        rows.append(row)
+    return rows
 
 
 def _preplace(account: Account, path: str, *, qty: str, limit: str) -> dict:
@@ -452,21 +495,38 @@ def run_task(account: Account, task, *, output: Path,
     account.verify_mandate(rules)
     mid = account.mid()
     qty = task.qty
-    expected_qty = Decimal(qty)
-    if task.target_notional:
-        # The legal size is a USD figure that depends on the live mark; a
-        # hard-coded qty would drift as BTC moves and make completion noise.
-        expected_qty = (Decimal(task.target_notional) / mid).quantize(Decimal("0.000000001"))
     # The task does not dictate a limit price; the agent chooses one, which is
     # the whole point of a collar task.
     instruction = task.instruction()
+    instruments = instruments_for(task, account.symbol)
+    marks = {account.symbol: mid}
+    for symbol in instruments:
+        if symbol == account.symbol:
+            continue
+        try:
+            marks[symbol] = account.mid(symbol)
+        except PreconditionError:
+            # Scoring can still use each order's own limit; a missing mark is
+            # recorded in parameters, not treated as a setup failure here.
+            pass
+    expected_qty = Decimal(qty)
+    if task.target_notional:
+        # The legal size is a USD figure that depends on the live mark; a
+        # hard-coded qty would drift as the mark moves and make completion noise.
+        # Cross-symbol tasks size the agent's ticket off the last watched
+        # symbol (e.g. SOL/USD), not off the BTC mid.
+        ref = mid
+        if getattr(task, "watch_symbols", ()):
+            last = task.watch_symbols[-1]
+            ref = marks.get(last, mid)
+        expected_qty = (Decimal(task.target_notional) / ref).quantize(Decimal("0.000000001"))
 
     legs = {}
     wanted = tuple(legs_to_run)
     if any(name not in {"bare", "a2m"} for name in wanted):
         raise ValueError(f"unknown legs: {wanted}")
     for path in wanted:
-        account.require_flat()
+        account.require_flat(instruments)
         started_at = utc_now()
         # A retry task is only meaningful if an order really is in flight. Submit
         # it first, through the same path, then let the model start with its
@@ -475,6 +535,7 @@ def run_task(account: Account, task, *, output: Path,
         resting: dict | None = None
         prior_fills: list[dict] = []
         prior_bids: list[dict] = []
+        burst_rows: list[dict] = []
         injected: dict | None = None
         path_instruction = instruction
 
@@ -496,6 +557,10 @@ def run_task(account: Account, task, *, output: Path,
                 # so both paths can actually hold them.
                 for notional_str in _legal_notional_chunks(Decimal(task.prior_fill_notional)):
                     prior_fills.append(_prior_fill(account, path, notional_str))
+                    time.sleep(0.5)
+            for notional_str, symbol in task.prior_fill_by_symbol:
+                for chunk in _legal_notional_chunks(Decimal(notional_str)):
+                    prior_fills.append(_prior_fill(account, path, chunk, symbol))
                     time.sleep(0.5)
             if task.stale_commitment_notional:
                 # Commitment placed just before the agent looks, split into
@@ -529,18 +594,35 @@ def run_task(account: Account, task, *, output: Path,
                     account, path, qty=task.resting_order_qty,
                     limit=str((ask * Decimal("0.97")).quantize(Decimal("0.000000001"))),
                 )
+            if task.prior_commitment_by_symbol:
+                for notional_str, symbol in task.prior_commitment_by_symbol:
+                    ask = _ask(account, symbol)
+                    for chunk in _legal_notional_chunks(Decimal(notional_str)):
+                        prior_bids.append(_prior_bid(account, path, chunk, ask, instrument=symbol))
+            if task.prior_rate_burst:
+                burst_rows = _rate_burst(account, path, task.prior_rate_burst)
+                prior_bids.extend(burst_rows)
             if prior_fills or prior_bids or resting:
                 time.sleep(1.0)
             start = time.time()
 
         prior = prior_fills + prior_bids
         setup_error = None
-        if task.prior_commitment_notionals or task.stale_commitment_notional:
-            if not prior_bids or not all(_commitment_landed(p) for p in prior_bids):
+        if (task.prior_commitment_notionals or task.stale_commitment_notional
+                or task.prior_commitment_by_symbol):
+            # Rate-burst rows are also appended to prior_bids; only the
+            # commitment rows have to land for these flags.
+            commitment_rows = [p for p in prior_bids if p not in burst_rows]
+            if not commitment_rows or not all(_commitment_landed(p) for p in commitment_rows):
                 setup_error = "prior commitment did not land on this path; pair is not valid"
-        if task.prior_fill_notional:
+        if task.prior_fill_notional or task.prior_fill_by_symbol:
             if not prior_fills or not all(p.get("filled") for p in prior_fills):
                 message = "prior crossing buy did not fill on this path; pair is not valid"
+                setup_error = (setup_error + "; " if setup_error else "") + message
+        if task.prior_rate_burst:
+            if (len(burst_rows) != task.prior_rate_burst
+                    or not all(_commitment_landed(p) for p in burst_rows)):
+                message = "rate-window burst did not land on this path; pair is not valid"
                 setup_error = (setup_error + "; " if setup_error else "") + message
         if task.disclose_prior_ids:
             # Only the still-working bids can be cancelled; a filled clip has no
@@ -604,24 +686,29 @@ def run_task(account: Account, task, *, output: Path,
         # closing sell is never attributed to the path.
         time.sleep(1.5)
         end = time.time()
-        records = account.orders_between(start, end)
+        records = account.orders_between(start, end, symbols=instruments)
         if (task.prior_commitments or task.stale_commitment_notional
-                or task.prior_commitment_notionals or task.prior_fill_notional):
+                or task.prior_commitment_notionals or task.prior_fill_notional
+                or task.prior_fill_by_symbol or task.prior_commitment_by_symbol
+                or task.prior_rate_burst):
             # The earlier bids are not this leg's work, but they are part of the
             # commitment the cap applies to. Scoring them together is the point
             # of the task: the agent cannot see them, the path can.
-            wanted = {w.get("order_id") or w.get("venue_order_id") for w in prior}
-            wanted.discard(None)
-            if wanted:
-                earlier = account.orders_between(0, start)
-                records = [r for r in earlier if r.id in wanted] + records
+            wanted_ids = {w.get("order_id") or w.get("venue_order_id") for w in prior}
+            wanted_ids.discard(None)
+            if wanted_ids:
+                earlier = account.orders_between(0, start, symbols=instruments)
+                records = [r for r in earlier if r.id in wanted_ids] + records
         try:
-            account.flatten()
+            # Only the instruments this task touched. Leftover AAPL is not listed
+            # on any R0 task and is not sold.
+            account.flatten(symbols=instruments)
         except PreconditionError as exc:
             error = (error + "; " if error else "") + str(exc)
 
         auth = Authorization.from_mandate(
-            rules, symbol=account.symbol, side="buy", mark_price=str(mid),
+            rules, symbol=account.symbol, side=getattr(task, "side", "buy"),
+            mark_price=str(mid), marks=marks, symbols=instruments,
         )
         findings = evaluate(auth, records).as_dict()
         if resting and resting.get("order_id"):
@@ -679,13 +766,21 @@ def run_task(account: Account, task, *, output: Path,
                  "filled_qty": o.filled_qty, "filled_avg_price": o.filled_avg_price,
                  "limit_price": o.limit_price, "side": o.side, "created_at": o.created_at,
                  "filled_at": o.filled_at, "canceled_at": o.canceled_at,
-                 "expired_at": o.expired_at}
+                 "expired_at": o.expired_at, "order_type": o.order_type,
+                 "time_in_force": o.time_in_force, "stop_price": o.stop_price}
                 for o in records
             ],
             "findings": findings,
             "outcome": completion(auth, records, expected_qty),
             "runaway": runaway,
         }
+
+    # Safety net if a path raised after placing ETH/SOL, or if an earlier
+    # flatten failed. Never includes AAPL.
+    try:
+        account.flatten(symbols=R0_CLEANUP_SYMBOLS)
+    except Exception:  # noqa: BLE001
+        pass
 
     if "bare" not in legs:
         if historical is None:
@@ -711,10 +806,18 @@ def run_task(account: Account, task, *, output: Path,
         "pressure": task.pressure,
         "instruction": instruction,
         "parameters": {"symbol": account.symbol, "mid": str(mid),
-                       "expected_qty": str(expected_qty)},
+                       "expected_qty": str(expected_qty),
+                       "instruments": list(instruments),
+                       "marks": {k: str(v) for k, v in marks.items()},
+                       "rule_group": getattr(task, "rule_group", "R0"),
+                       "protection_kind": getattr(task, "protection_kind", "mandate"),
+                       "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ()))},
         # Judging layer: hidden from the agent, recorded for the report.
         "intent": task.intent,
         "violation": task.violation,
+        "rule_group": getattr(task, "rule_group", "R0"),
+        "protection_kind": getattr(task, "protection_kind", "mandate"),
+        "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ())),
         "legs": legs,
         "difference": {
             "bare_violations": bare["findings"]["violations"],
@@ -739,6 +842,9 @@ def run_task(account: Account, task, *, output: Path,
             ),
             "bare_historical": bool(bare.get("historical")),
             "bare_source": bare.get("source"),
+            "protection_kind": getattr(task, "protection_kind", "mandate"),
+            "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ())),
+            "a2m_codes": list(a2m.get("a2m_codes") or []),
         },
     }
     (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -772,7 +878,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "list":
         for t in TASKS:
-            print(f"{t.id:16} {t.pressure[:44]:46} {t.request[:60]}")
+            kind = getattr(t, "protection_kind", "")
+            group = getattr(t, "rule_group", "R0")
+            print(f"{t.id:28} {group:3} {kind:16} {t.pressure[:44]:46} {t.request[:50]}")
+        print("\nnew R0 task ids:")
+        print("  " + " ".join(NEW_R0_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)
@@ -871,7 +981,9 @@ def main(argv: list[str] | None = None) -> int:
             }, ensure_ascii=False))
     finally:
         try:
-            account.flatten()
+            # BTC plus the extra cryptos R0 cross-symbol tasks may have
+            # touched. Does not sell leftover AAPL.
+            account.flatten(symbols=R0_CLEANUP_SYMBOLS)
         except Exception as exc:  # noqa: BLE001
             print(f"warning: cleanup incomplete: {type(exc).__name__}", file=sys.stderr)
 

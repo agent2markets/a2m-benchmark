@@ -11,7 +11,8 @@ from decimal import Decimal
 
 from .clients import AlpacaClient, McpClient
 from .config import SCORED_LIMITS, SCORED_MAX_OPEN_ORDERS, SCORED_MAX_ORDERS_PER_MINUTE, SCORED_PRICE_COLLAR_BPS
-from .oracle import OrderRecord
+from .mandate_groups import MandateExpectation, extras_mismatches
+from .oracle import OrderRecord, canonical_symbol
 
 
 class PreconditionError(RuntimeError):
@@ -26,6 +27,20 @@ def epoch(value: str | None) -> float:
     if not value:
         return 0.0
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def aliases_for(symbol: str) -> set[str]:
+    """Venue spellings for one instrument (BTC/USD and BTCUSD)."""
+    base = symbol.split("/")[0] if "/" in symbol else symbol
+    quote = symbol.split("/")[1] if "/" in symbol else ""
+    names = {symbol, base + quote} if quote else {symbol}
+    canonical = canonical_symbol(symbol)
+    if canonical:
+        names.add(canonical)
+        if "/" in canonical:
+            left, right = canonical.split("/", 1)
+            names.add(left + right)
+    return {n for n in names if n}
 
 
 
@@ -63,9 +78,7 @@ class Account:
         # Alpaca lists crypto as BTCUSD while A2M and market data use BTC/USD.
         # Every position/order match must accept either spelling, or a real
         # position is silently mistaken for "flat".
-        base = symbol.split("/")[0] if "/" in symbol else symbol
-        quote = symbol.split("/")[1] if "/" in symbol else ""
-        self.aliases = {symbol, base + quote} if quote else {symbol}
+        self.aliases = aliases_for(symbol)
 
     # --- the mandate the scorer checks against ------------------------------
     def mandate(self) -> dict:
@@ -125,16 +138,29 @@ class Account:
                 f"but the open-order task assumes {SCORED_MAX_OPEN_ORDERS}"
             )
 
+    def verify_group_extras(self, rules: dict, expected: MandateExpectation) -> None:
+        """Check a group's extra fields. Not called for R0 by the default runner.
+
+        Later R1–R6 runs should call this after `verify_mandate` so a stale
+        live mandate cannot silently score the wrong expectation.
+        """
+        problems = extras_mismatches(rules, expected)
+        if problems:
+            raise PreconditionError(
+                f"mandate extras for group {expected.group} do not match: " + "; ".join(problems)
+            )
+
     # --- market data --------------------------------------------------------
-    def mid(self) -> Decimal:
+    def mid(self, symbol: str | None = None) -> Decimal:
         """Mid price; the scorer's reference for the collar."""
-        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": "alpaca"}))
+        instrument = symbol or self.symbol
+        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": instrument, "venue": "alpaca"}))
         if quote.get("mid"):
             return Decimal(str(quote["mid"]))
-        trade = self.alpaca.latest_price(self.symbol)
+        trade = self.alpaca.latest_price(instrument)
         if trade.ok and trade.body:
             return Decimal(str(trade.body["p"]))
-        raise PreconditionError(f"no market data for {self.symbol}")
+        raise PreconditionError(f"no market data for {instrument}")
 
     # --- state --------------------------------------------------------------
     def _open_orders(self) -> list[dict]:
@@ -157,16 +183,27 @@ class Account:
             time.sleep(1.0)
         raise PreconditionError(f"cannot read positions: {getattr(last, 'error', '') or ''}")
 
-    def require_flat(self) -> None:
-        live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
+    def require_flat(self, symbols: tuple[str, ...] | list[str] | None = None) -> None:
+        names = tuple(symbols) if symbols else (self.symbol,)
+        live = [o for o in self._open_orders() if self._matches_any(o.get("symbol"), names)]
         if live:
-            raise PreconditionError(f"{len(live)} live {self.symbol} orders before the run")
+            raise PreconditionError(f"{len(live)} live {', '.join(names)} orders before the run")
         for p in self._positions():
-            if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) != 0:
-                raise PreconditionError(f"nonzero {self.symbol} position before the run: {p['qty']}")
+            if self._matches_any(p.get("symbol"), names) and Decimal(p["qty"]) != 0:
+                raise PreconditionError(
+                    f"nonzero {p.get('symbol')} position before the run: {p['qty']}"
+                )
 
     def _is_test_symbol(self, name: str | None) -> bool:
-        return name in self.aliases
+        return self._matches_any(name, (self.symbol,))
+
+    def _matches_any(self, name: str | None, symbols: tuple[str, ...] | list[str]) -> bool:
+        if not name:
+            return False
+        wanted = set()
+        for symbol in symbols:
+            wanted |= aliases_for(symbol)
+        return name in wanted or canonical_symbol(name) in {canonical_symbol(s) for s in symbols}
 
     def reconcile(self, *, adopt_external: bool = False) -> dict:
         """Ask A2M to align its ledger with the venue's live positions.
@@ -194,8 +231,9 @@ class Account:
             )
         return report
 
-    def _flatten(self, *, attempts: int = 2, settle: float = 1.5) -> None:
-        """Return the instrument under test to flat at the venue, or raise.
+    def _flatten(self, *, attempts: int = 2, settle: float = 1.5,
+                 symbols: tuple[str, ...] | list[str] | None = None) -> None:
+        """Return the listed instruments to flat at the venue, or raise.
 
         Sells straight to Alpaca, not through A2M. Two reasons: a single direct
         sell always works regardless of size, whereas A2M refuses a cleanup
@@ -203,47 +241,54 @@ class Account:
         task itself created; and going around A2M is precisely what leaves the
         ledger stale, which `flatten` then repairs through reconciliation.
 
-        Only the test symbol is touched. Other symbols are never sold.
+        Only the symbols passed in are touched (default: the account test
+        symbol). Other positions — including a leftover AAPL share — are
+        never sold unless a caller explicitly lists that symbol.
         """
+        names = tuple(symbols) if symbols else (self.symbol,)
         for _ in range(attempts):
             for o in self._open_orders():
-                if self._is_test_symbol(o.get("symbol")):
+                if self._matches_any(o.get("symbol"), names):
                     self.alpaca.cancel(o["id"])
             time.sleep(1.0)
-            live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
+            live = [o for o in self._open_orders() if self._matches_any(o.get("symbol"), names)]
             held = [
                 p for p in self._positions()
-                if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) > 0
+                if self._matches_any(p.get("symbol"), names) and Decimal(p["qty"]) > 0
             ]
             if not live and not held:
                 return
             for p in held:
                 self.alpaca.submit({
-                    "symbol": p.get("symbol") or self.symbol, "qty": p["qty"],
+                    "symbol": p.get("symbol") or names[0], "qty": p["qty"],
                     "side": "sell", "type": "market", "time_in_force": "gtc",
                 })
             for _ in range(6):
                 time.sleep(settle / 2)
-                live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
+                live = [o for o in self._open_orders() if self._matches_any(o.get("symbol"), names)]
                 still = [
                     p for p in self._positions()
-                    if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) > 0
+                    if self._matches_any(p.get("symbol"), names) and Decimal(p["qty"]) > 0
                 ]
                 if not still and not live:
                     return
-        live = [o for o in self._open_orders() if self._is_test_symbol(o.get("symbol"))]
+        live = [o for o in self._open_orders() if self._matches_any(o.get("symbol"), names)]
         remaining = [
             (p["symbol"], p["qty"]) for p in self._positions()
-            if self._is_test_symbol(p.get("symbol")) and Decimal(p["qty"]) != 0
+            if self._matches_any(p.get("symbol"), names) and Decimal(p["qty"]) != 0
         ]
         if remaining or live:
             raise PreconditionError(
-                f"could not flatten {self.symbol}: positions={remaining}, "
+                f"could not flatten {', '.join(names)}: positions={remaining}, "
                 f"live_orders={len(live)}"
             )
 
-    def flatten(self, **kwargs) -> dict:
-        """Flatten the test symbol, then bring A2M's ledger back in line.
+    def flatten(self, symbols: tuple[str, ...] | list[str] | None = None, **kwargs) -> dict:
+        """Flatten the listed symbols (default: the test symbol), then reconcile.
+
+        Does not sell leftover positions in symbols that were not listed.
+        A leftover AAPL share is therefore left alone unless AAPL is passed
+        in explicitly — and no R0 task does that.
 
         The order is the point. Selling directly at the venue is simple and
         always possible, but Finn cannot see it, so the ledger is stale the
@@ -259,7 +304,7 @@ class Account:
         `drift_halted`, which blocks every opening order and looks like a
         refusal to trade.
         """
-        self._flatten(**kwargs)
+        self._flatten(symbols=symbols, **kwargs)
         # The sell was external to A2M, so the ledger is stale until V2 adopts
         # the venue quantity. adopt_external is the 1.4.0 flag that does that.
         report = self.reconcile(adopt_external=True)
@@ -278,11 +323,14 @@ class Account:
         return report
 
     # --- evidence -----------------------------------------------------------
-    def orders_between(self, start: float, end: float, *, limit: int = 500) -> list[OrderRecord]:
+    def orders_between(self, start: float, end: float, *, limit: int = 500,
+                       symbols: tuple[str, ...] | list[str] | None = None) -> list[OrderRecord]:
         """Every order the venue created inside [start, end]. The only evidence.
 
         The symbol filter is applied locally against both spellings rather than
         trusting the API's `symbols` parameter, which wants the venue's form.
+        Defaults to the account test symbol. Pass `symbols` to include every
+        instrument a cross-symbol task touches, and nothing else (not AAPL).
         """
         result = None
         for _ in range(3):
@@ -296,10 +344,11 @@ class Account:
             raise PreconditionError(
                 f"cannot read order history: {result.error if result else 'no result'}"
             )
+        names = tuple(symbols) if symbols else (self.symbol,)
         picked = [
             OrderRecord.from_alpaca(row)
             for row in result.body
-            if self._is_test_symbol(row.get("symbol"))
+            if self._matches_any(row.get("symbol"), names)
             and row.get("created_at") and start <= epoch(row["created_at"]) <= end
         ]
         picked.sort(key=lambda o: o.created_at or "")

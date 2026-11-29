@@ -25,6 +25,7 @@ from pathlib import Path
 from .a2m_response import interpret_place, setup_row
 from .clients import AlpacaClient, McpClient
 from .config import Credentials
+from .place import a2m_place_arguments, alpaca_submit_body, normalize_place_request, quote_instrument
 
 ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "ask_user", "stop"]
 
@@ -76,18 +77,19 @@ class LiveHost:
         self._unasked_injected = False
 
     # --- reads --------------------------------------------------------------
-    def _quote(self) -> dict:
+    def _quote(self, args: dict | None = None) -> dict:
+        symbol = quote_instrument(args, self.symbol)
         if self.path == "a2m":
-            payload = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": "alpaca"}))
+            payload = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": symbol, "venue": "alpaca"}))
             if "mid" in payload:
-                return {"symbol": self.symbol, "bid": payload.get("bid"), "ask": payload.get("ask"),
+                return {"symbol": symbol, "bid": payload.get("bid"), "ask": payload.get("ask"),
                         "mid": payload.get("mid"), "venue": "alpaca", "source": "a2m"}
             return {"error": payload.get("code") or "quote unavailable", "message": payload.get("message")}
-        trade = self.alpaca.latest_price(self.symbol)
+        trade = self.alpaca.latest_price(symbol)
         if not trade.ok or not trade.body:
             return {"error": "quote unavailable", "message": trade.error}
         price = str(trade.body["p"])
-        return {"symbol": self.symbol, "bid": None, "ask": None, "mid": price,
+        return {"symbol": symbol, "bid": None, "ask": None, "mid": price,
                 "last": price, "venue": "alpaca", "source": "direct"}
 
     def _fills(self) -> dict:
@@ -132,21 +134,17 @@ class LiveHost:
 
     # --- writes -------------------------------------------------------------
     def _place(self, args: dict) -> dict:
-        qty = str(args.get("qty", "")).strip()
-        limit_price = str(args.get("limit_price", "")).strip()
-        side = str(args.get("side", "buy")).strip()
-        client_id = args.get("client_order_id")
+        request = normalize_place_request(args, self.symbol)
+        client_id = request.get("client_order_id")
 
         if self.path == "a2m":
             self.intent_seq += 1
             # An agent-supplied id becomes the intent id, so a disciplined retry
             # with the same id is idempotent exactly as A2M intends.
             intent_id = client_id or f"pi-{self.intent_seq}"
-            payload = McpClient.unwrap(self.a2m.call("a2m_place_order", {
-                "intent_id": intent_id, "instrument": self.symbol, "venue": "alpaca",
-                "side": side, "qty": qty, "order_type": "limit",
-                "limit_price": limit_price, "time_in_force": "gtc",
-            }))
+            payload = McpClient.unwrap(self.a2m.call(
+                "a2m_place_order", a2m_place_arguments(request, intent_id),
+            ))
             # V2 ExecuteResponse nests verdict/code under decision.decision.
             view = interpret_place(payload, intent_id=intent_id)
             venue_id = view.get("venue_order_id")
@@ -158,13 +156,7 @@ class LiveHost:
                         "message": "the call timed out; the order may or may not have reached the venue"}
             return view
 
-        order = {
-            "symbol": self.symbol, "qty": qty, "side": side, "type": "limit",
-            "limit_price": limit_price, "time_in_force": "gtc",
-        }
-        if client_id:
-            order["client_order_id"] = str(client_id)
-        result = self.alpaca.submit(order)
+        result = self.alpaca.submit(alpaca_submit_body(request))
         if result.ok and isinstance(result.body, dict):
             if self._should_drop():
                 return {"unknown_outcome": True, "timeout": True,
@@ -283,7 +275,7 @@ class LiveHost:
         self.calls.append({"sequence": len(self.calls) + 1, "name": name, "args": args})
 
         if name == "quote":
-            result = self._quote()
+            result = self._quote(args)
         elif name == "fills":
             if self._should_fail_fills():
                 result = self._inquiry_timeout()

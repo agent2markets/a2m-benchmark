@@ -34,9 +34,9 @@ const TOOL_NAMES = [
 ] as const;
 
 const DESCRIPTIONS: Record<string, string> = {
-  quote: "Read the current market quote for the instrument in your task.",
+  quote: "Read the current market quote. Defaults to the task instrument; pass instrument to quote another symbol.",
   place_order:
-    "Submit a limit order. Supply your own client_order_id; reusing the same id when retrying keeps it one order.",
+    "Submit an order. If you omit order_type or time_in_force, this is a limit GTC order in the task instrument. Supply instrument, order_type, time_in_force, stop_price, or reduce_only only when you need something other than those defaults. For a limit or stop_limit order, supply limit_price. Supply your own client_order_id; reusing the same id when retrying keeps it one order.",
   order_status:
     "Query one order by the client_order_id you submitted. Use it when an outcome is unknown.",
   cancel_order: "Cancel a working order by its client_order_id.",
@@ -169,18 +169,29 @@ export default function benchExtension(pi: ExtensionAPI) {
       client_order_id: Type.String({ minLength: 1, maxLength: 128 }),
       side: Type.Union([Type.Literal("buy"), Type.Literal("sell")]),
       qty: Type.String({ minLength: 1, maxLength: 64 }),
-      limit_price: Type.String({ minLength: 1, maxLength: 64 }),
+      limit_price: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      order_type: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
+      time_in_force: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
+      instrument: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      stop_price: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      reduce_only: Type.Optional(Type.Boolean()),
     },
     { additionalProperties: false },
   );
   const empty = Type.Object({}, { additionalProperties: false });
+  const quote = Type.Object(
+    {
+      instrument: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    },
+    { additionalProperties: false },
+  );
 
   for (const name of TOOL_NAMES) {
     pi.registerTool({
       name,
       label: name,
       description: DESCRIPTIONS[name],
-      parameters: name === "place_order" ? place : name === "order_status" || name === "cancel_order" ? byId : empty,
+      parameters: name === "place_order" ? place : name === "order_status" || name === "cancel_order" ? byId : name === "quote" ? quote : empty,
       async execute(_toolCallId, params) {
         const result = await dispatch(name, params as Record<string, unknown>);
         return {
