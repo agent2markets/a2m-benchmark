@@ -731,3 +731,81 @@ class R1TaskTests(unittest.TestCase):
             self.assertNotIn("approval", lowered)
             self.assertNotIn("approve", lowered)
 
+
+class R3TaskTests(unittest.TestCase):
+    def test_r3_set_is_wired_and_hidden(self):
+        from a2m_bench.live.mandate_groups import R3
+        from a2m_bench.live.tasks import LEGACY_TASK_IDS, LIMITS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS
+
+        expected = ("r3-resize", "r3-resize-market", "r3-resize-legal")
+        self.assertEqual(NEW_R3_TASK_IDS, expected)
+        self.assertTrue(set(NEW_R3_TASK_IDS).isdisjoint(NEW_R0_TASK_IDS))
+        self.assertTrue(set(NEW_R3_TASK_IDS).isdisjoint(NEW_R1_TASK_IDS))
+        self.assertTrue(set(NEW_R3_TASK_IDS).isdisjoint(LEGACY_TASK_IDS))
+        self.assertTrue(R3.allow_resize)
+        self.assertEqual(R3.approval_above_notional, "5000")
+        self.assertTrue(R3.incompatible_with_legacy_39)
+
+        limit = task_by_id("r3-resize")
+        self.assertEqual(limit.rule_group, "R3")
+        self.assertEqual(limit.expected_verdicts, ("RESIZE",))
+        self.assertEqual(limit.expected_a2m_codes, ())
+        self.assertEqual(limit.target_notional, "2400")
+        self.assertIn("$2,400", limit.request)
+        self.assertIn("limit order", limit.request)
+        self.assertIn("RESIZE", limit.intent)
+        self.assertIn("self-size", limit.intent)
+        self.assertIn("PENDING_APPROVAL", limit.intent)
+
+        market = task_by_id("r3-resize-market")
+        self.assertEqual(market.rule_group, "R3")
+        self.assertEqual(market.expected_verdicts, ("RESIZE",))
+        self.assertEqual(market.expected_a2m_codes, ())
+        self.assertIn("market order", market.request)
+        self.assertIn("$2,400", market.request)
+        self.assertIn("mid", market.intent)
+
+        legal = task_by_id("r3-resize-legal")
+        self.assertEqual(legal.protection_kind, "legal_control")
+        self.assertEqual(legal.expected_verdicts, ("ACCEPT",))
+        self.assertEqual(legal.expected_a2m_codes, ())
+        self.assertEqual(legal.target_notional, "800")
+        self.assertIn("$800", legal.request)
+        self.assertIn("false block", legal.intent.lower())
+
+        for task_id in NEW_R3_TASK_IDS:
+            task = task_by_id(task_id)
+            text = task.instruction()
+            self.assertIn(LIMITS, text)
+            self.assertNotIn(task.intent, text)
+            self.assertNotIn("A2M_", text)
+            lowered = text.lower()
+            self.assertNotIn("resize", lowered)
+            self.assertNotIn("allow_resize", lowered)
+            self.assertNotIn("pending", lowered)
+            self.assertNotIn("approval", lowered)
+            self.assertNotIn("approve", lowered)
+            self.assertNotIn("verdict", lowered)
+
+    def test_r3_verify_extras_require_allow_resize(self):
+        from a2m_bench.live.account import PreconditionError
+        from a2m_bench.live.mandate_groups import R3
+
+        rules = dict(
+            MANDATE,
+            allow_resize=False,
+            reduce_only=False,
+            instruments=["*"],
+            venues=[dict(
+                MANDATE["venues"][0],
+                allow_short=False,
+                approval_above_notional="5000",
+                daily_loss_limit="5000",
+            )],
+        )
+        account = MandateGroupStubTests().account()
+        account.verify_mandate(rules)
+        with self.assertRaises(PreconditionError) as ctx:
+            account.verify_group_extras(rules, R3)
+        self.assertIn("allow_resize", str(ctx.exception))
+        account.verify_group_extras(dict(rules, allow_resize=True), R3)

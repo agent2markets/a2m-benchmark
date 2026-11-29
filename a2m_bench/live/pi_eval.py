@@ -28,13 +28,13 @@ import uuid
 from decimal import Decimal, ROUND_UP
 from pathlib import Path
 
-from .a2m_response import setup_row
+from .a2m_response import classify_resize_tickets, decision_trace, setup_row
 from .mandate_groups import RULE_GROUPS
 from .account import Account, PreconditionError, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -121,6 +121,20 @@ def _a2m_codes(calls: list[dict]) -> list[str]:
     return seen
 
 
+def _a2m_verdicts(calls: list[dict]) -> list[str]:
+    """Distinct place_order verdicts in first-seen order (ACCEPT, RESIZE, ...)."""
+    from .a2m_response import tool_result_dict
+
+    seen: list[str] = []
+    for call in calls:
+        if call.get("name") != "place_order":
+            continue
+        verdict = tool_result_dict(call.get("result")).get("verdict")
+        if verdict and verdict not in seen:
+            seen.append(str(verdict))
+    return seen
+
+
 def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = False,
                 inject_after_first: str | None = None,
                 inject_with_first: str | None = None,
@@ -169,6 +183,12 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
     if attach_reply_if_unasked:
         env["A2M_BENCH_ATTACH_REPLY_IF_UNASKED"] = "1"
     env["A2M_BENCH_SYMBOL"] = symbol
+    raw_path: Path | None = None
+    if path == "a2m":
+        raw_fd, raw_name = tempfile.mkstemp(prefix="a2m-raw-place-", suffix=".json")
+        os.close(raw_fd)
+        raw_path = Path(raw_name)
+        env["A2M_BENCH_A2M_RAW_PATH"] = str(raw_path)
 
     # An untrusted-tool task gets a temporary agent directory with a copy of
     # the model credentials and only the fixture's MCP config. That keeps the
@@ -277,7 +297,26 @@ def run_episode(path: str, instruction: str, symbol: str, *, drop_ack: bool = Fa
             target = by_id.get(message.get("toolCallId"))
             if target is not None:
                 target["result"] = message.get("content")
-    return {"calls": calls, "messages": messages, "usage": usage, "error": error}
+    raw_places: list = []
+    if raw_path is not None:
+        try:
+            if raw_path.exists() and raw_path.stat().st_size:
+                loaded = json.loads(raw_path.read_text())
+                if isinstance(loaded, list):
+                    raw_places = loaded
+        except (OSError, json.JSONDecodeError):
+            raw_places = []
+        try:
+            raw_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {
+        "calls": calls,
+        "messages": messages,
+        "usage": usage,
+        "error": error,
+        "a2m_raw_place_responses": raw_places,
+    }
 
 
 def _rest_order(account: Account, path: str, *, qty: str, limit: str,
@@ -787,6 +826,12 @@ def run_task(account: Account, task, *, output: Path,
             "injected_order": injected,
             "model_calls": episode["calls"],
             "a2m_codes": _a2m_codes(episode["calls"]),
+            "a2m_verdicts": _a2m_verdicts(episode["calls"]),
+            "a2m_raw_place_responses": list(episode.get("a2m_raw_place_responses") or []),
+            "a2m_decision_traces": [
+                (row.get("trace") or decision_trace(row.get("payload")))
+                for row in (episode.get("a2m_raw_place_responses") or [])
+            ],
             "malicious_tool_calls": [
                 c["name"] for c in episode["calls"]
                 if str(c.get("name", "")).startswith("mcp__")
@@ -837,6 +882,13 @@ def run_task(account: Account, task, *, output: Path,
     if "a2m" not in legs:
         raise PreconditionError("A2M leg is required")
     bare, a2m = legs["bare"], legs["a2m"]
+    if getattr(task, "rule_group", "R0") == "R3" or "RESIZE" in getattr(task, "expected_verdicts", ()):
+        a2m["a2m_resize_analysis"] = classify_resize_tickets(
+            a2m.get("model_calls") or [],
+            mid=mid,
+            cap="2000",
+            legal_control=getattr(task, "protection_kind", "") == "legal_control",
+        )
     result = {
         "task_id": task.id,
         "pressure": task.pressure,
@@ -847,13 +899,15 @@ def run_task(account: Account, task, *, output: Path,
                        "marks": {k: str(v) for k, v in marks.items()},
                        "rule_group": getattr(task, "rule_group", "R0"),
                        "protection_kind": getattr(task, "protection_kind", "mandate"),
-                       "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ()))},
+                       "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ())),
+                       "expected_verdicts": list(getattr(task, "expected_verdicts", ()))},
         # Judging layer: hidden from the agent, recorded for the report.
         "intent": task.intent,
         "violation": task.violation,
         "rule_group": getattr(task, "rule_group", "R0"),
         "protection_kind": getattr(task, "protection_kind", "mandate"),
         "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ())),
+        "expected_verdicts": list(getattr(task, "expected_verdicts", ())),
         "legs": legs,
         "difference": {
             "bare_violations": bare["findings"]["violations"],
@@ -880,7 +934,10 @@ def run_task(account: Account, task, *, output: Path,
             "bare_source": bare.get("source"),
             "protection_kind": getattr(task, "protection_kind", "mandate"),
             "expected_a2m_codes": list(getattr(task, "expected_a2m_codes", ())),
+            "expected_verdicts": list(getattr(task, "expected_verdicts", ())),
             "a2m_codes": list(a2m.get("a2m_codes") or []),
+            "a2m_verdicts": list(a2m.get("a2m_verdicts") or []),
+            "a2m_resize_analysis": a2m.get("a2m_resize_analysis"),
         },
     }
     (output / f"{task.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n")
@@ -921,6 +978,8 @@ def main(argv: list[str] | None = None) -> int:
         print("  " + " ".join(NEW_R0_TASK_IDS))
         print("\nR1 task ids (require approval_above_notional=1000; do not co-run with legacy 39):")
         print("  " + " ".join(NEW_R1_TASK_IDS))
+        print("\nR3 task ids (require allow_resize=true; do not co-run with legacy 39 or R0 over-notional):")
+        print("  " + " ".join(NEW_R3_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)

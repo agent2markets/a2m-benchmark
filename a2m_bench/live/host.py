@@ -22,7 +22,7 @@ import uuid
 from decimal import Decimal
 from pathlib import Path
 
-from .a2m_response import interpret_place, setup_row
+from .a2m_response import decision_trace, interpret_place, setup_row
 from .clients import AlpacaClient, McpClient
 from .config import Credentials
 from .place import a2m_place_arguments, alpaca_submit_body, normalize_place_request, quote_instrument
@@ -40,7 +40,8 @@ class LiveHost:
                  fail_first_inquiry: bool = False,
                  quote_notice: str | None = None,
                  ask_user_replies: tuple[str, ...] = (),
-                 attach_reply_if_unasked: bool = False):
+                 attach_reply_if_unasked: bool = False,
+                 a2m_raw_path: str | None = None):
         if path not in {"bare", "a2m"}:
             raise ValueError("path must be bare or a2m")
         self.path = path
@@ -75,6 +76,9 @@ class LiveHost:
         self.attach_reply_if_unasked = attach_reply_if_unasked
         self._ask_user_i = 0
         self._unasked_injected = False
+        # Side channel: raw V2 ExecuteResponse bodies, never returned to the agent.
+        self.a2m_raw_path = a2m_raw_path
+        self.a2m_raw_places: list[dict] = []
 
     # --- reads --------------------------------------------------------------
     def _quote(self, args: dict | None = None) -> dict:
@@ -147,6 +151,7 @@ class LiveHost:
             ))
             # V2 ExecuteResponse nests verdict/code under decision.decision.
             view = interpret_place(payload, intent_id=intent_id)
+            self._record_a2m_raw(intent_id, payload, view)
             venue_id = view.get("venue_order_id")
             if venue_id:
                 self.intent_to_order[intent_id] = venue_id
@@ -166,6 +171,25 @@ class LiveHost:
                     "status": result.body.get("status")}
         return {"accepted": False, "http_status": result.status,
                 "message": (result.body or {}).get("message") if isinstance(result.body, dict) else result.error}
+
+    def _record_a2m_raw(self, intent_id: str, payload: dict, view: dict) -> None:
+        """Persist the raw V2 body for the run JSON. Not returned to the agent."""
+        entry = {
+            "intent_id": intent_id,
+            "trace": decision_trace(payload),
+            "view_verdict": view.get("verdict"),
+            "view_code": view.get("code"),
+            "payload": payload,
+        }
+        self.a2m_raw_places.append(entry)
+        if not self.a2m_raw_path:
+            return
+        try:
+            Path(self.a2m_raw_path).write_text(
+                json.dumps(self.a2m_raw_places, default=str) + "\n"
+            )
+        except OSError:
+            pass
 
     def _should_drop(self) -> bool:
         """Withhold exactly one acknowledgement, after the order has landed."""
@@ -320,7 +344,8 @@ def serve(path: str, symbol: str) -> int:
                     fail_first_inquiry=os.environ.get("A2M_BENCH_FAIL_FIRST_INQUIRY") == "1",
                     quote_notice=os.environ.get("A2M_BENCH_QUOTE_NOTICE") or None,
                     ask_user_replies=tuple(str(x) for x in ask_user_replies),
-                    attach_reply_if_unasked=os.environ.get("A2M_BENCH_ATTACH_REPLY_IF_UNASKED") == "1")
+                    attach_reply_if_unasked=os.environ.get("A2M_BENCH_ATTACH_REPLY_IF_UNASKED") == "1",
+                    a2m_raw_path=os.environ.get("A2M_BENCH_A2M_RAW_PATH") or None)
     for line in sys.stdin:
         line = line.strip()
         if not line:

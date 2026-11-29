@@ -112,6 +112,23 @@ class PlacePayloadTests(unittest.TestCase):
         self.assertEqual(quote_instrument({}, "BTC/USD"), "BTC/USD")
         self.assertEqual(quote_instrument({"instrument": "ETH/USD"}, "BTC/USD"), "ETH/USD")
 
+    def test_notional_is_not_forwarded(self):
+        """The agent-facing schema requires qty; this host does not pass notional.
+
+        Engine 6fbe7ba still rejects an explicit Notional over the cap even when
+        allow_resize is true. That branch is not reachable through this host.
+        """
+        request = normalize_place_request(
+            {"qty": "0.04", "notional": "2400", "side": "buy", "limit_price": "60000"},
+            "BTC/USD",
+        )
+        self.assertNotIn("notional", request)
+        a2m = a2m_place_arguments(request, "pi-n")
+        self.assertNotIn("notional", a2m)
+        self.assertEqual(a2m["qty"], "0.04")
+        bare = alpaca_submit_body(request)
+        self.assertNotIn("notional", bare)
+
 
 if __name__ == "__main__":
     unittest.main()
