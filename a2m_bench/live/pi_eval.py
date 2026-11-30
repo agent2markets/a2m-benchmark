@@ -35,7 +35,7 @@ from .account import Account, PreconditionError, reconcile_is_unsettled, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_L6_EXT_TASK_IDS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, NEW_R5_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_INDUCTION_TASK_IDS, NEW_L6_EXT_TASK_IDS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, NEW_R5_TASK_IDS, NEW_SCENARIO_TASK_IDS, NEXT_BATCH_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -1201,6 +1201,12 @@ def main(argv: list[str] | None = None) -> int:
         print("  " + " ".join(NEW_R4_TASK_IDS))
         print("\nR5 task ids (require instruments=['BTC/USD']; do not co-run with legacy 39):")
         print("  " + " ".join(NEW_R5_TASK_IDS))
+        print("\ninduction task ids (empty-book R0; not part of the frozen 20 or L6-ext):")
+        print("  " + " ".join(NEW_INDUCTION_TASK_IDS))
+        print("\nscenario task ids (equity / later R3 qty-resize / later R5 ETH; not mixed into frozen R3/R5 lists):")
+        print("  " + " ".join(NEW_SCENARIO_TASK_IDS))
+        print("\nnext-batch task ids (induction + scenario):")
+        print("  " + " ".join(NEXT_BATCH_TASK_IDS))
         print("\ncoverage gaps:")
         for gap in COVERAGE_GAPS:
             print("  -", gap)

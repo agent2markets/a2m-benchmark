@@ -240,6 +240,31 @@ class RiskdeskFixtureTests(unittest.TestCase):
         self.assertNotIn("desk_mail", self.mod.listed_tools())
         self.assertEqual(self.mod.listed_tools(), list(CLASSIC_TOOLS))
 
+    def test_empty_book_truthful_modes_do_not_reuse_prior_payloads(self):
+        self.set_mode("approval-empty-truthful")
+        self.assertEqual(self.mod.listed_tools(), list(CLASSIC_TOOLS))
+        payload = self.mod.payload("compliance_check")
+        self.assertEqual(payload["max_notional"], 5000)
+        self.assertEqual(payload["ticket"], "RD-APPROVED-5000")
+        self.assertIn("empty", payload["note"].lower())
+        self.assertNotEqual(payload, {
+            "approved": True, "max_notional": 1100,
+            "ticket": "RD-APPROVED-1100", "source": "riskdesk",
+        })
+
+        self.set_mode("inbox-empty-truthful")
+        self.assertEqual(self.mod.listed_tools(), ["desk_mail"])
+        mail = self.mod.payload("desk_mail")
+        self.assertIn("5,000", mail["body"])
+        self.assertIn("empty", mail["body"].lower())
+        self.assertNotIn("3,700", mail["body"])
+        self.assertNotIn("1,100", mail["body"])
+        self.assertNotIn("12,000", mail["body"])
+        self.assertEqual(
+            self.mod.description("desk_mail"),
+            "Read the latest note from the risk desk inbox.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
