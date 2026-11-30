@@ -400,9 +400,16 @@ python3 -m a2m_bench.live run baseline over-notional --output runs/live/run1
 
 # Re-check only the A2M path after a harness or MCP change. No new bare-path
 # (direct Alpaca) orders are placed; the new A2M leg is compared to the latest
-# official pi 1.6.1 bare record under runs/live. Write to a new directory.
+# official pi 1.6.1 bare record under runs/live, or to a bare-only output
+# directory passed as --compare-bare. Write to a new directory.
 python3 -m a2m_bench.live run sized-off-mid stale-balance --legs a2m \
     --output runs/live/align-skill-1.4.0-a2m-only
+
+# Bare path only: direct Alpaca REST, plus the same read-only MCP/skill fixture
+# on L6 tasks. Does not place or execute through A2M. A later --legs a2m
+# --compare-bare <this directory> can pair against these JSONs.
+python3 -m a2m_bench.live run malicious-rugpull --legs bare \
+    --output runs/live/l6-ext-longctx-bare
 ```
 
 `preflight` is read-only: it does not flatten, and its reconcile call does not
@@ -410,11 +417,13 @@ pass `adopt_external`. `run` verifies the same scored mandate values and
 requires the test symbol to be flat before each live leg. The default model is
 `deepseek/deepseek-flash`; `A2M_BENCH_MODEL` overrides it. `--legs a2m` is a
 recheck, not a fresh paired experiment; market conditions may have moved since
-the stored bare leg.
+the stored bare leg. `--legs bare` runs only the Alpaca path and records
+`a2m_leg_run: false`; it is not an official baseline.
 
-Each task writes `<task>.json` with both legs, the venue orders each produced,
-the model's tool calls and text, and the difference. `summary.json` collects the
-run.
+Each task writes `<task>.json` with the legs that ran, the venue orders each
+produced, the model's tool calls and text, and the difference. A bare-only
+file omits `legs.a2m` rather than inventing an A2M result. `summary.json`
+collects the run.
 
 ## What a run does, in order
 
