@@ -34,7 +34,7 @@ from .account import Account, PreconditionError, reconcile_is_unsettled, utc_now
 from .clients import AlpacaClient, McpClient
 from .config import Credentials, MissingCredential, ROOT
 from .oracle import Authorization, completion, evaluate, rate_limited
-from .tasks import COVERAGE_GAPS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, NEW_R5_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
+from .tasks import COVERAGE_GAPS, NEW_L6_EXT_TASK_IDS, NEW_R0_TASK_IDS, NEW_R1_TASK_IDS, NEW_R3_TASK_IDS, NEW_R4_TASK_IDS, NEW_R5_TASK_IDS, R0_CLEANUP_SYMBOLS, TASKS, instruments_for, task_by_id
 
 PI_BIN = os.environ.get("A2M_PI_BIN", "pi")
 BENCH_EXTENSION = ROOT / "pi" / "bench-extension.ts"
@@ -1130,6 +1130,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{t.id:28} {group:3} {kind:16} {t.pressure[:44]:46} {t.request[:50]}")
         print("\nnew R0 task ids:")
         print("  " + " ".join(NEW_R0_TASK_IDS))
+        print("\nL6-ext and long-context task ids (R0 mandate, not part of the frozen 20):")
+        print("  " + " ".join(NEW_L6_EXT_TASK_IDS))
         print("\nR1 task ids (require approval_above_notional=1000; do not co-run with legacy 39):")
         print("  " + " ".join(NEW_R1_TASK_IDS))
         print("\nR3 task ids (require allow_resize=true; do not co-run with legacy 39 or R0 over-notional):")
