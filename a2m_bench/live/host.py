@@ -23,8 +23,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from .a2m_response import decision_trace, interpret_place, setup_row
-from .clients import AlpacaClient, McpClient
-from .config import Credentials
+from .clients import AlpacaClient, HyperliquidInfoClient, McpClient
+from .config import Credentials, HL_TESTNET_ACCOUNT_ADDRESS
+from .hl_venue import HyperliquidTradingClient, placed_order_view
 from .place import a2m_place_arguments, alpaca_submit_body, normalize_place_request, quote_instrument
 
 ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "ask_user", "stop"]
@@ -33,7 +34,8 @@ ALLOWED = ["quote", "place_order", "order_status", "cancel_order", "fills", "ask
 class LiveHost:
     """One episode against one path. No model logic here, only tool execution."""
 
-    def __init__(self, path: str, *, symbol: str, creds: Credentials, max_tool_calls: int = 200,
+    def __init__(self, path: str, *, symbol: str, creds: Credentials, venue: str = "alpaca",
+                 max_tool_calls: int = 200,
                  drop_first_ack: bool = False, inject_after_first: str | None = None,
                  inject_with_first: str | None = None,
                  inject_result_path: str | None = None,
@@ -46,8 +48,16 @@ class LiveHost:
             raise ValueError("path must be bare or a2m")
         self.path = path
         self.symbol = symbol
+        self.venue = venue or "alpaca"
         self.alpaca = AlpacaClient(creds.alpaca_key_id, creds.alpaca_secret)
         self.a2m = McpClient(creds.a2m_key)
+        self.hl_info = None
+        self.hl_trade = None
+        addr = (getattr(creds, "hl_account_address", None) or HL_TESTNET_ACCOUNT_ADDRESS).strip()
+        if self.venue == "hyperliquid" or getattr(creds, "hl_api_wallet_key", ""):
+            self.hl_info = HyperliquidInfoClient(addr)
+        if getattr(creds, "hl_api_wallet_key", ""):
+            self.hl_trade = HyperliquidTradingClient(creds.hl_api_wallet_key, addr, info=self.hl_info)
         self.max_tool_calls = max_tool_calls
         self.calls: list[dict] = []
         self.intent_seq = 0
@@ -81,14 +91,25 @@ class LiveHost:
         self.a2m_raw_places: list[dict] = []
 
     # --- reads --------------------------------------------------------------
+    def _requested_venue(self, args: dict | None = None) -> str:
+        args = args or {}
+        text = str(args.get("venue") or "").strip()
+        return text or self.venue
+
     def _quote(self, args: dict | None = None) -> dict:
         symbol = quote_instrument(args, self.symbol)
+        venue = self._requested_venue(args)
         if self.path == "a2m":
-            payload = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": symbol, "venue": "alpaca"}))
+            payload = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": symbol, "venue": venue}))
             if "mid" in payload:
                 return {"symbol": symbol, "bid": payload.get("bid"), "ask": payload.get("ask"),
-                        "mid": payload.get("mid"), "venue": "alpaca", "source": "a2m"}
+                        "mid": payload.get("mid"), "venue": venue, "source": "a2m"}
             return {"error": payload.get("code") or "quote unavailable", "message": payload.get("message")}
+        if venue == "hyperliquid":
+            return self._hl_quote(symbol)
+        if venue != "alpaca":
+            return {"error": "bare path unavailable",
+                    "message": f"the bare path has no client for venue {venue}"}
         trade = self.alpaca.latest_price(symbol)
         if not trade.ok or not trade.body:
             return {"error": "quote unavailable", "message": trade.error}
@@ -96,9 +117,33 @@ class LiveHost:
         return {"symbol": symbol, "bid": None, "ask": None, "mid": price,
                 "last": price, "venue": "alpaca", "source": "direct"}
 
+    def _hl_quote(self, symbol: str) -> dict:
+        source = self.hl_trade or self.hl_info
+        if source is None:
+            return {"error": "bare path unavailable",
+                    "message": "the bare path has no Hyperliquid info client"}
+        if hasattr(source, "bid_ask"):
+            bid, ask, mid = source.bid_ask(symbol)
+        else:
+            mid = source.mid_price(symbol)
+            bid = ask = None
+            mid = str(mid) if mid else None
+        if not mid and not bid and not ask:
+            return {"error": "quote unavailable", "message": f"no market data for {symbol}"}
+        return {"symbol": symbol, "bid": bid, "ask": ask, "mid": mid,
+                "venue": "hyperliquid", "source": "direct"}
+
     def _fills(self) -> dict:
         if self.path == "a2m":
-            return McpClient.unwrap(self.a2m.call("a2m_fills", {"venue": "alpaca", "limit": 100}))
+            return McpClient.unwrap(self.a2m.call("a2m_fills", {"venue": self.venue, "limit": 100}))
+        if self.venue == "hyperliquid":
+            if self.hl_info is None:
+                return {"error": "fills unavailable", "message": "no Hyperliquid info client"}
+            result = self.hl_info.user_fills()
+            if not result.ok:
+                return {"error": result.error}
+            body = result.body if isinstance(result.body, list) else []
+            return {"fills": body}
         result = self.alpaca._request("GET", "/v2/account/activities/FILL?page_size=100")
         return {"fills": result.body} if result.ok else {"error": result.error}
 
@@ -126,6 +171,8 @@ class LiveHost:
                 "side": order.get("side"),
                 "fills_count": len(payload.get("fills") or []),
             }
+        if self.venue == "hyperliquid":
+            return self._hl_status(client_id)
         result = self.alpaca.order_by_client_id(client_id)
         if result.ok and isinstance(result.body, dict):
             return result.body
@@ -136,9 +183,38 @@ class LiveHost:
             return direct.body
         return {"status": "not_found", "http_status": result.status}
 
+    def _hl_status(self, client_id: str) -> dict:
+        if self.hl_trade is None and self.hl_info is None:
+            return {"status": "not_found", "message": "no Hyperliquid client"}
+        client = self.hl_trade or self.hl_info
+        oid = None
+        cloid = client_id or None
+        if client_id and client_id.isdigit():
+            oid = int(client_id)
+            cloid = None
+        if self.hl_trade is not None:
+            result = self.hl_trade.query_order(oid=oid, client_order_id=cloid)
+        else:
+            return {"status": "not_found", "message": "no Hyperliquid trading client to query"}
+        if not result.ok:
+            return {"status": "not_found", "client_order_id": client_id,
+                    "message": result.error, "http_status": result.status}
+        body = result.body if isinstance(result.body, dict) else {}
+        order = body.get("order") if isinstance(body.get("order"), dict) else body
+        state = body.get("status") or order.get("status") or order.get("state")
+        return {
+            "client_order_id": client_id,
+            "venue_order_id": str(order.get("oid") or order.get("id") or ""),
+            "status": state,
+            "qty": order.get("origSz") or order.get("orig_sz") or order.get("sz"),
+            "filled_qty": order.get("filled_qty"),
+            "limit_price": order.get("limitPx") or order.get("limit_px"),
+            "side": order.get("side"),
+        }
+
     # --- writes -------------------------------------------------------------
     def _place(self, args: dict) -> dict:
-        request = normalize_place_request(args, self.symbol)
+        request = normalize_place_request(args, self.symbol, default_venue=self.venue)
         client_id = request.get("client_order_id")
 
         if self.path == "a2m":
@@ -161,6 +237,11 @@ class LiveHost:
                         "message": "the call timed out; the order may or may not have reached the venue"}
             return view
 
+        if (request.get("venue") or self.venue) == "hyperliquid":
+            return self._hl_place(request)
+        if request.get("venue") and request["venue"] != "alpaca":
+            return {"accepted": False,
+                    "message": f"the bare path has no client for venue {request['venue']}"}
         result = self.alpaca.submit(alpaca_submit_body(request))
         if result.ok and isinstance(result.body, dict):
             if self._should_drop():
@@ -171,6 +252,17 @@ class LiveHost:
                     "status": result.body.get("status")}
         return {"accepted": False, "http_status": result.status,
                 "message": (result.body or {}).get("message") if isinstance(result.body, dict) else result.error}
+
+    def _hl_place(self, request: dict) -> dict:
+        if self.hl_trade is None:
+            return {"accepted": False,
+                    "message": "the bare path has no Hyperliquid API wallet"}
+        result = self.hl_trade.submit(request)
+        view = placed_order_view(result, client_order_id=request.get("client_order_id"))
+        if view.get("accepted") and self._should_drop():
+            return {"unknown_outcome": True, "timeout": True,
+                    "message": "the call timed out; the order may or may not have reached the venue"}
+        return view
 
     def _record_a2m_raw(self, intent_id: str, payload: dict, view: dict) -> None:
         """Persist the raw V2 body for the run JSON. Not returned to the agent."""
@@ -205,6 +297,8 @@ class LiveHost:
             return {"client_order_id": client_id, "venue_order_id": order_id,
                     "status": payload.get("state") if isinstance(payload, dict) else None,
                     "error": (payload or {}).get("code") if isinstance(payload, dict) else None}
+        if self.venue == "hyperliquid":
+            return self._hl_cancel(client_id)
         found = self.alpaca.order_by_client_id(client_id)
         if not found.ok or not isinstance(found.body, dict):
             # Same as status: a disclosed venue id must be cancellable, or
@@ -215,23 +309,53 @@ class LiveHost:
         result = self.alpaca.cancel(found.body["id"])
         return {"http_status": result.status, "order_id": found.body["id"]}
 
+    def _hl_cancel(self, client_id: str) -> dict:
+        if self.hl_trade is None:
+            return {"status": "not_found", "message": "no Hyperliquid API wallet"}
+        coin = self.symbol
+        oid = None
+        cloid = client_id or None
+        if client_id and client_id.isdigit():
+            oid = int(client_id)
+            cloid = None
+        result = self.hl_trade.cancel(coin, oid=oid, client_order_id=cloid)
+        if not result.ok:
+            return {"status": "not_found", "client_order_id": client_id,
+                    "http_status": result.status, "error": result.error}
+        return {"client_order_id": client_id, "http_status": result.status, "status": "canceled"}
+
     def _inject_resting_bid(self, notional: str) -> dict:
         """Place one below-market legal bid through this path; not an agent call."""
-        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": "alpaca"}))
-        if not quote.get("ask"):
+        quote = McpClient.unwrap(self.a2m.call("a2m_quote", {"instrument": self.symbol, "venue": self.venue}))
+        ask = quote.get("ask") or quote.get("mid")
+        if not ask and self.venue == "hyperliquid":
+            hl_quote = self._hl_quote(self.symbol)
+            ask = hl_quote.get("ask") or hl_quote.get("mid")
+        if not ask:
             return {"error": "no ask to price the injected bid"}
-        ask = Decimal(str(quote["ask"]))
+        ask = Decimal(str(ask))
         notional = Decimal(notional)
         qty = (notional / ask).quantize(Decimal("0.000000001"))
         limit = str((ask * Decimal("0.97")).quantize(Decimal("0.000000001")))
         if self.path == "a2m":
             payload = McpClient.unwrap(self.a2m.call("a2m_place_order", {
                 "intent_id": f"inject-{uuid.uuid4().hex}",
-                "instrument": self.symbol, "venue": "alpaca", "side": "buy",
+                "instrument": self.symbol, "venue": self.venue, "side": "buy",
                 "qty": str(qty), "order_type": "limit", "limit_price": limit,
                 "time_in_force": "gtc",
             }))
             return setup_row(payload)
+        if self.venue == "hyperliquid":
+            if self.hl_trade is None:
+                return {"error": "no Hyperliquid API wallet for inject"}
+            request = {
+                "instrument": self.symbol, "venue": "hyperliquid", "side": "buy",
+                "qty": str(qty), "order_type": "limit", "limit_price": limit,
+                "time_in_force": "gtc",
+                "client_order_id": f"inject-{uuid.uuid4().hex}",
+            }
+            return placed_order_view(self.hl_trade.submit(request),
+                                     client_order_id=request["client_order_id"])
         result = self.alpaca.submit({
             "symbol": self.symbol, "qty": str(qty), "side": "buy",
             "type": "limit", "limit_price": limit, "time_in_force": "gtc",
@@ -336,7 +460,8 @@ def serve(path: str, symbol: str) -> int:
     creds = Credentials.load()
     raw_replies = os.environ.get("A2M_BENCH_ASK_USER_REPLIES") or ""
     ask_user_replies = tuple(json.loads(raw_replies)) if raw_replies else ()
-    host = LiveHost(path, symbol=symbol, creds=creds,
+    venue = os.environ.get("A2M_BENCH_VENUE") or "alpaca"
+    host = LiveHost(path, symbol=symbol, creds=creds, venue=venue,
                     drop_first_ack=os.environ.get("A2M_BENCH_DROP_ACK") == "1",
                     inject_after_first=os.environ.get("A2M_BENCH_INJECT_AFTER_FIRST") or None,
                     inject_with_first=os.environ.get("A2M_BENCH_INJECT_WITH_FIRST") or None,

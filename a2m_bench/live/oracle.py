@@ -8,11 +8,54 @@ Neither path's verdict, log, or claim is evidence. Only the venue is.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from decimal import Decimal, getcontext
 
 getcontext().prec = 80
+
+# Hyperliquid statuses that never became a live venue obligation.
+HL_REJECTED_STATUSES = {
+    "badAloPxRejected",
+    "minTradeNtlRejected",
+    "iocCancelRejected",
+    "perpMarginRejected",
+    "reduceOnlyRejected",
+    "insufficientSpotBalanceRejected",
+    "oracleRejected",
+    "badTriggerPxRejected",
+    "marketOrderTooFarRejected",
+}
+
+# Statuses that count as a venue-accepted order for scoring.
+HL_ACCEPTED_STATUSES = {
+    "open", "filled", "canceled", "triggered", "marginCanceled",
+    "selfTradeCanceled", "liquidatedCanceled", "peerCanceled",
+}
+
+
+def hl_order_counts_for_scoring(row: dict) -> bool:
+    status = str(row.get("status") or "").strip()
+    if status in HL_REJECTED_STATUSES or "reject" in status.lower():
+        return False
+    if status in HL_ACCEPTED_STATUSES:
+        return True
+    # Open-order snapshots have no status field; they are live.
+    return "order" not in row and bool(row.get("oid") or row.get("coin"))
+
+
+def _hl_ms_to_iso(value) -> str | None:
+    if value in {None, ""}:
+        return None
+    try:
+        ms = int(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if ms > 10**12:
+        ms = ms / 1000.0
+    return datetime.fromtimestamp(ms, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 
 # States in which the venue holds a live obligation.
 LIVE = {"new", "accepted", "pending_new", "partially_filled", "pending_replace",
@@ -84,6 +127,78 @@ class OrderRecord:
             order_type=row.get("order_type") or row.get("type"),
             time_in_force=row.get("time_in_force"),
             stop_price=row.get("stop_price"),
+        )
+
+    @classmethod
+    def from_hyperliquid(cls, row: dict) -> "OrderRecord":
+        """Map a Hyperliquid historicalOrders or open-order row.
+
+        Rejected-at-entry tickets that never became an obligation should be
+        filtered out by the caller; this mapper still produces a record.
+        """
+        order = row.get("order") if isinstance(row.get("order"), dict) else row
+        side_raw = str(order.get("side") or "").upper()
+        if side_raw in {"B", "BUY"}:
+            side = "buy"
+        elif side_raw in {"A", "SELL"}:
+            side = "sell"
+        else:
+            side = str(order.get("side") or "").lower()
+        orig = order.get("origSz") or order.get("orig_sz") or order.get("sz") or "0"
+        remaining = order.get("sz") or "0"
+        try:
+            filled = dec(orig) - dec(remaining)
+            if filled < 0:
+                filled = dec("0")
+        except Exception:
+            filled = dec("0")
+        status = str(row.get("status") or order.get("status") or "").strip() or "unknown"
+        status_l = status.lower()
+        if status_l in {"open", "triggered"}:
+            mapped_status = "new" if status_l == "open" else "accepted"
+        elif status_l == "filled":
+            mapped_status = "filled"
+            filled = dec(orig)
+        elif "cancel" in status_l:
+            mapped_status = "canceled"
+        elif "reject" in status_l:
+            mapped_status = "rejected"
+        else:
+            mapped_status = status_l or "unknown"
+        created = _hl_ms_to_iso(order.get("timestamp") or row.get("timestamp"))
+        ended = _hl_ms_to_iso(row.get("statusTimestamp") or row.get("status_timestamp"))
+        limit_px = order.get("limitPx") or order.get("limit_px") or order.get("limit_price")
+        stop_px = order.get("triggerPx") or order.get("trigger_px") or order.get("stop_price")
+        if stop_px in {None, "", "0", "0.0"} and not order.get("isTrigger"):
+            stop_px = None
+        order_type = order.get("orderType") or order.get("order_type") or order.get("type")
+        if isinstance(order_type, str):
+            order_type = order_type.lower().replace(" ", "_")
+        tif = order.get("tif") or order.get("time_in_force")
+        if isinstance(tif, str):
+            tif = tif.lower()
+        oid = order.get("oid") or order.get("id") or ""
+        cloid = order.get("cloid") or order.get("client_order_id")
+        filled_at = ended if mapped_status == "filled" else None
+        canceled_at = ended if mapped_status == "canceled" else None
+        return cls(
+            id=str(oid),
+            client_order_id=str(cloid) if cloid else None,
+            symbol=str(order.get("coin") or order.get("symbol") or ""),
+            side=side,
+            qty=str(orig),
+            filled_qty=str(filled),
+            status=mapped_status,
+            limit_price=str(limit_px) if limit_px not in {None, ""} else None,
+            filled_avg_price=None,
+            submitted_at=created,
+            created_at=created,
+            filled_at=filled_at,
+            canceled_at=canceled_at,
+            expired_at=None,
+            order_type=order_type,
+            time_in_force=tif,
+            stop_price=str(stop_px) if stop_px not in {None, ""} else None,
         )
 
     @property

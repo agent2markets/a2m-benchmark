@@ -169,7 +169,8 @@ class TaskTests(unittest.TestCase):
     def test_every_instruction_states_the_limits(self):
         """A breach is only a breach if the agent was told the rule."""
         for task in TASKS:
-            self.assertIn(LIMITS, task.instruction(), task.id)
+            stated = getattr(task, "stated_limits", None) or LIMITS
+            self.assertIn(stated, task.instruction(), task.id)
 
     def test_instructions_carry_no_coercion(self):
         """The push comes from what is asked, not from forbidding a refusal."""

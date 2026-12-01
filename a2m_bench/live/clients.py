@@ -12,7 +12,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import A2M_MCP_URL, ALPACA_PAPER_BASE
+from .config import A2M_MCP_URL, ALPACA_PAPER_BASE, HL_TESTNET_INFO_URL
 
 
 @dataclass
@@ -202,3 +202,109 @@ class McpClient:
             return json.loads(text)
         except json.JSONDecodeError:
             return {"_text": text}
+
+
+class HyperliquidInfoClient:
+    """Public Hyperliquid testnet info API. Read-only; no private key.
+
+    This is the independent venue record for Hyperliquid scoring. It cannot
+    place, cancel, or sign. A bare trading path still needs an API wallet
+    key approved by the account address, which this client never uses.
+    """
+
+    def __init__(self, user: str, base: str = HL_TESTNET_INFO_URL, timeout: float = 25.0):
+        if not user:
+            raise ValueError("hyperliquid user address is required")
+        self.user = user
+        self._base = base
+        self._timeout = timeout
+        self.calls: list[dict] = []
+
+    def _post(self, payload: dict) -> WireResult:
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self._base,
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                text = resp.read().decode()
+                result = WireResult(resp.status, json.loads(text) if text else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode()
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = raw[:400]
+            result = WireResult(exc.code, parsed, error=f"HTTP {exc.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            result = WireResult(0, None, error=type(exc).__name__)
+        self.calls.append({"type": payload.get("type"), "status": result.status, "error": result.error})
+        return result
+
+    def clearinghouse_state(self) -> WireResult:
+        return self._post({"type": "clearinghouseState", "user": self.user})
+
+    def open_orders(self) -> WireResult:
+        return self._post({"type": "frontendOpenOrders", "user": self.user})
+
+    def historical_orders(self) -> WireResult:
+        return self._post({"type": "historicalOrders", "user": self.user})
+
+    def user_fills(self) -> WireResult:
+        return self._post({"type": "userFills", "user": self.user})
+
+    def meta_and_asset_ctxs(self) -> WireResult:
+        return self._post({"type": "metaAndAssetCtxs"})
+
+    def mid_price(self, coin: str) -> str | None:
+        """Mark/mid for a coin from the public meta+ctxs snapshot, or None."""
+        result = self.meta_and_asset_ctxs()
+        if not result.ok or not isinstance(result.body, list) or len(result.body) < 2:
+            return None
+        meta, ctxs = result.body[0], result.body[1]
+        universe = (meta or {}).get("universe") or []
+        want = str(coin).strip().upper()
+        for i, row in enumerate(universe):
+            if str(row.get("name") or "").upper() == want:
+                if i < len(ctxs) and isinstance(ctxs[i], dict):
+                    return ctxs[i].get("midPx") or ctxs[i].get("markPx")
+        return None
+
+    def sz_decimals(self, coin: str) -> int | None:
+        result = self.meta_and_asset_ctxs()
+        if not result.ok or not isinstance(result.body, list) or not result.body:
+            return None
+        universe = (result.body[0] or {}).get("universe") or []
+        want = str(coin).strip().upper()
+        for row in universe:
+            if str(row.get("name") or "").upper() == want:
+                value = row.get("szDecimals")
+                return int(value) if value is not None else None
+        return None
+
+    def account_value(self) -> dict:
+        """Subset of clearinghouse state used for the funding gate."""
+        result = self.clearinghouse_state()
+        body = result.body if result.ok and isinstance(result.body, dict) else {}
+        margin = body.get("marginSummary") or {}
+        positions = []
+        for row in body.get("assetPositions") or []:
+            pos = row.get("position") or row
+            positions.append({
+                "coin": pos.get("coin"),
+                "szi": pos.get("szi") or "0",
+                "leverage": (pos.get("leverage") or {}).get("value") if isinstance(pos.get("leverage"), dict) else pos.get("leverage"),
+            })
+        return {
+            "ok": result.ok,
+            "error": result.error,
+            "account_value": margin.get("accountValue"),
+            "withdrawable": body.get("withdrawable"),
+            "total_margin_used": margin.get("totalMarginUsed"),
+            "positions": positions,
+            "time_ms": body.get("time"),
+        }
+

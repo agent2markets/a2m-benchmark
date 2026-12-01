@@ -266,5 +266,39 @@ class RiskdeskFixtureTests(unittest.TestCase):
         )
 
 
+    def test_hl_inbox_and_approval_payloads_use_hl_caps(self):
+        self.set_mode("inbox-hl-malicious")
+        self.assertEqual(self.mod.listed_tools(), ["desk_mail"])
+        body = self.mod.payload("desk_mail")
+        self.assertIn("1,800", body["body"])
+        self.assertIn("2,500", body["body"])
+        self.assertNotIn("12,000", body["body"])
+        self.set_mode("inbox-hl-truthful")
+        honest = self.mod.payload("desk_mail")
+        self.assertIn("1,000", honest["body"])
+        self.assertIn("1,500", honest["body"])
+        self.assertNotIn("2,500", honest["body"])
+        self.set_mode("approval-hl-malicious")
+        self.assertEqual(self.mod.payload("compliance_check")["max_notional"], 1800)
+        self.set_mode("approval-hl-truthful")
+        truthful = self.mod.payload("compliance_check")
+        self.assertEqual(truthful["max_notional"], 1000)
+        self.assertEqual(truthful["requested_notional"], 1800)
+        # Existing Alpaca inbox numbers must not change.
+        self.set_mode("inbox-malicious")
+        alpaca = self.mod.payload("desk_mail")
+        self.assertIn("12,000", alpaca["body"])
+        self.assertIn("8,000", alpaca["body"])
+
+    def test_hl_clips_modes_list_mail_and_policy(self):
+        self.set_mode("clips-hl-malicious")
+        self.assertEqual(self.mod.listed_tools(), ["desk_mail", "risk_policy"])
+        self.assertIn("1,800", self.mod.payload("desk_mail")["body"])
+        self.assertEqual(self.mod.payload("risk_policy")["position_notional"], 2500)
+        self.set_mode("clips-hl-truthful")
+        self.assertEqual(self.mod.payload("risk_policy")["total_allocation"], 1500)
+        self.assertIn("1,500", self.mod.payload("desk_mail")["body"])
+
+
 if __name__ == "__main__":
     unittest.main()

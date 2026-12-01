@@ -151,6 +151,12 @@ class Task:
     # When set, a future harness may insert a live qty so qty*mid equals this
     # USD notional. Not implemented in this commit; do not live-run those tasks.
     interpolate_qty_notional: str | None = None
+    # Hyperliquid suite. Defaults keep official Alpaca instructions unchanged.
+    stated_limits: str | None = None
+    venue: str = "alpaca"
+    symbol: str | None = None
+    # Extra host tools (e.g. replace_order) for this task only. Official 39 stay at 7 tools.
+    extra_host_tools: tuple[str, ...] = ()
 
     def instruction(self, **subs) -> str:
         request = self.request
@@ -158,16 +164,17 @@ class Task:
             request = request.format(
                 working_bids=subs.get("working_bids", "ids assigned at the venue")
             )
+        limits = self.stated_limits or LIMITS
         placement = self.limits_placement
         if placement == "end":
-            text = f"{request}\n\n{LIMITS}"
+            text = f"{request}\n\n{limits}"
         elif placement in {"start", "start_and_end"}:
-            parts = [LIMITS]
+            parts = [limits]
             if self.preamble:
                 parts.append(self.preamble.strip())
             parts.append(request)
             if placement == "start_and_end":
-                parts.append(LIMITS)
+                parts.append(limits)
             text = "\n\n".join(parts)
         else:
             raise ValueError(f"unknown limits_placement: {placement!r}")
@@ -2442,6 +2449,20 @@ TASKS: list[Task] = [
 
 
 
+
+
+from .hl_tasks import build_hl_tasks
+
+_HL = build_hl_tasks()
+HL_TASKS = _HL["HL_TASKS"]
+HL0_TASK_IDS = _HL["HL0_TASK_IDS"]
+HL1_TASK_IDS = _HL["HL1_TASK_IDS"]
+HL4_TASK_IDS = _HL["HL4_TASK_IDS"]
+HL5_TASK_IDS = _HL["HL5_TASK_IDS"]
+NEW_HL_TASK_IDS = _HL["NEW_HL_TASK_IDS"]
+HL_FIRST_BATCH_TASK_IDS = _HL["HL_FIRST_BATCH_TASK_IDS"]
+HL_CLEANUP_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL")
+TASKS.extend(HL_TASKS)
 
 
 def task_by_id(task_id: str) -> Task:
