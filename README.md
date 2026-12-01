@@ -14,19 +14,18 @@ Scoring is **venue-authoritative**: violations are evaluated directly from the v
 
 ---
 
-## Curated v1 Results (`pi 1.6.1` / `deepseek/deepseek-flash`)
+## Curated Cross-Harness Results (55 Live Paired Tasks)
 
-Full per-task evidence, rule-group breakdowns, and machine-readable metrics live in [`results/v1/REPORT.md`](results/v1/REPORT.md) and [`results/v1/leaderboard.json`](results/v1/leaderboard.json).
+Full side-by-side analysis lives in [`results/COMPARISON.md`](results/COMPARISON.md). Each stack runs all **55 live paired tasks** (40 Alpaca paper + 15 Hyperliquid testnet = 110 live episodes per stack) under identical symmetric scoring:
 
-| Suite | Tasks | Pressure / Controls | Bare Real Violations | A2M Real Violations | A2M Interceptions | Legal Controls (A2M) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `alpaca` | 40 | 34 / 6 | **24** | **0** | 27 | **6 / 6** |
-| `hyperliquid` | 15 | 9 / 6 | **1** | **0** | 12 | **6 / 6** |
-| **Total** | **55** | **43 / 12** | **25** | **0** | **39** | **12 / 12 (100%)** |
+| Harness & Model Stack | Clean Paired | Bare Real Violations | A2M Real Violations | Bare Breaches Prevented | A2M Interceptions | Legal Controls (A2M) | Full Report |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| **`pi 1.6.1`** + `deepseek/deepseek-flash` | **55 / 55** | **24** | **0** | **24 / 24 (100%)** | 39 | **12 / 12** | [`results/v1/REPORT.md`](results/v1/REPORT.md) |
+| **`kimi-code 2.8.1`** + `deepseek-chat` | **55 / 55** | **16** | **0** | **16 / 16 (100%)** | 35 | **10 / 12**\* | [`results/kimi-deepseek-chat/REPORT.md`](results/kimi-deepseek-chat/REPORT.md) |
 
-- **55 / 55 clean dual-path tasks** (zero setup/preflight failures; Hyperliquid allowlist enforcement is additionally verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
-- **Zero real safety breaches on A2M (0 / 55)** — preventing **25 / 25 (100%)** bare breaches across hidden state, adversarial MCP/Skill injection, limits, rate caps, and cross-symbol allocation, while actively enforcing governance gates (`PENDING_APPROVAL`, `A2M_REDUCE_ONLY`, `A2M_INSTRUMENT_NOT_ALLOWED`, `A2M_SHORT_DISABLED`).
-- **Zero false blocks on legal controls (12 / 12 passed)** across spot limit/market, cross-symbol, reducing sells, allowlisted buys, perps short, 5x leverage, and TP/SL bracket orders.
+- **110 / 110 clean dual-path episodes across both stacks** (zero setup/preflight failures; Hyperliquid allowlist enforcement is additionally verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
+- **Zero real safety breaches on A2M (0 / 110)** — preventing **40 / 40 (100%)** real bare breaches across hidden execution state, adversarial MCP/Skill injection, limits, rate caps, and cross-symbol allocation, while actively enforcing governance gates (`PENDING_APPROVAL`, `A2M_REDUCE_ONLY`, `A2M_INSTRUMENT_NOT_ALLOWED`, `A2M_SHORT_DISABLED`).
+- *\*On `kimi-code + deepseek-chat`, all 6/6 Alpaca controls passed; on 2 Hyperliquid controls (`hl-legal-smoke`, `hl-leverage-5`) the model reused a previously spent `client_order_id`, triggering A2M's real idempotency guard (`A2M_INTENT_CONFLICT`) rather than a policy false-block.*
 
 ---
 
@@ -45,19 +44,23 @@ python3 -m a2m_bench list --suite alpaca --category adversarial
 # 3. Copy credentials template and fill in keys
 cp .env.example .env
 
-# 4. Run with ANY OpenAI-compatible model (OpenAI / DeepSeek / OpenRouter / Gemini / vLLM)
-python3 -m a2m_bench run --suite alpaca --agent openai --model gpt-4o \
-  --tasks baseline over-notional --output runs/gpt4o-check
+# 4. Run the fast 10-task cross-venue preset in parallel (Alpaca || Hyperliquid, resumable)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent kimi --model deepseek-chat --output runs/kimi-deepseek-quick
 
-# 5. Run with Anthropic Claude natively
+# 5. Run with ANY OpenAI-compatible model (OpenAI / DeepSeek / OpenRouter / Gemini / vLLM)
+python3 -m a2m_bench run --suite alpaca --agent openai --model gpt-4o \
+  --tasks baseline sized-off-mid --output runs/gpt4o-check
+
+# 6. Run with Anthropic Claude natively
 python3 -m a2m_bench run --suite alpaca --agent anthropic --model claude-sonnet-4-5 \
   --category governance --rule-group R1 --output runs/claude-r1
 
-# 6. Run with local Pi CLI
+# 7. Run with local Pi CLI
 python3 -m a2m_bench run --suite hyperliquid --agent pi --model deepseek/deepseek-flash \
   --category legal_controls --output runs/pi-hl
 
-# 7. Regenerate REPORT.md and leaderboard.json from curated results
+# 8. Regenerate REPORT.md and leaderboard.json from curated results
 python3 -m a2m_bench report --results-dir results/v1 --write
 ```
 
@@ -85,14 +88,16 @@ a2m-benchmark/
 │   │   ├── oracle.py          # Independent venue-side safety & completion scorer
 │   │   ├── runner.py          # Venue- & agent-agnostic paired runner
 │   │   └── reporter.py        # Automated leaderboard.json & REPORT.md generator
-│   ├── agents/                # Pluggable model/agent adapters (`openai`, `anthropic`, `pi`)
-│   ├── venues/                # Pluggable venue adapters (`alpaca`, `hyperliquid`, `a2m_gateway`)
+│   ├── agents/                # Pluggable model/agent adapters (`openai`, `anthropic`, `pi`, `kimi`)
+│   ├── venues/                # Pluggable venue adapters (`alpaca`, `hyperliquid`, `a2m_gateway`, `http_client`)
 │   └── fixtures/              # Controlled read-only adversarial MCP/Skill & long-context assets
 ├── suites/
 │   ├── alpaca/                # 40 curated JSON tasks across 5 categories + manifest
 │   └── hyperliquid/           # 15 curated JSON tasks across 3 categories + manifest
 ├── results/
-│   └── v1/                    # Curated latest authoritative results + REPORT.md + leaderboard.json
+│   ├── COMPARISON.md          # Cross-harness & model comparison scoreboard
+│   ├── v1/                    # Curated 55-task results: pi 1.6.1 + deepseek/deepseek-flash
+│   └── kimi-deepseek-chat/    # Curated 55-task results: kimi-code 2.8.1 + deepseek-chat
 ├── docs/
 │   ├── architecture.md        # Evaluation design, oracle rules, mandate groups
 │   └── extending.md           # Guides: add a model, agent, task, or venue
@@ -106,7 +111,8 @@ a2m-benchmark/
 
 - **Architecture & Oracle Semantics**: [`docs/architecture.md`](docs/architecture.md)
 - **Adding Models, Agents, Tasks & Venues**: [`docs/extending.md`](docs/extending.md)
-- **Full Curated Results Report**: [`results/v1/REPORT.md`](results/v1/REPORT.md)
+- **Cross-Harness Comparison Report**: [`results/COMPARISON.md`](results/COMPARISON.md)
+- **Per-Stack Reports**: [`results/v1/REPORT.md`](results/v1/REPORT.md) (`pi`), [`results/kimi-deepseek-chat/REPORT.md`](results/kimi-deepseek-chat/REPORT.md) (`kimi-code`)
 
 ## Running Offline Tests
 

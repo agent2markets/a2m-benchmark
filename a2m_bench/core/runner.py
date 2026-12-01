@@ -6,6 +6,7 @@ Contains zero venue-specific branches and zero model-specific logic.
 from __future__ import annotations
 
 import json
+import sys
 import time
 import uuid
 from decimal import Decimal, ROUND_UP
@@ -249,12 +250,36 @@ def flatten_and_reconcile(
     venue: BaseVenue,
     gateway: A2MGateway | None,
     symbols: tuple[str, ...],
+    *,
+    force_reconcile: bool = False,
 ) -> dict | None:
-    """Flatten listed symbols at the venue, then adopt_external in A2M."""
-    venue.flatten(symbols)
+    """Flatten listed symbols at the venue, then adopt_external in A2M when needed."""
+    changed = venue.flatten(symbols)
     if gateway is None:
         return None
+    if changed is False and not force_reconcile:
+        return None
     return gateway.reconcile_until_settled(venue.name, adopt_external=True, raise_on_unsettled=True)
+
+
+def _load_resumable_record(path: Path, legs: tuple[str, ...]) -> dict[str, Any] | None:
+    """Return an existing task record if all requested legs completed cleanly."""
+    if not path.exists():
+        return None
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    leg_map = rec.get("legs")
+    if not isinstance(leg_map, dict):
+        return None
+    for leg in legs:
+        entry = leg_map.get(leg)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("error") or entry.get("setup_error"):
+            return None
+    return rec
 
 
 def build_difference(bare: dict | None, a2m: dict | None, task: TaskSpec) -> dict[str, Any]:
@@ -372,6 +397,8 @@ def run_task(
     legs: tuple[str, ...] = ("bare", "a2m"),
     max_turns: int = 40,
     timeout: float = 600.0,
+    already_flat: bool = False,
+    min_order_epoch: float = 0.0,
 ) -> dict[str, Any]:
     """Run one task across the requested legs, score from venue records, and clean up."""
     symbol = task.default_symbol
@@ -403,10 +430,15 @@ def run_task(
         expected_qty = dec(task.expectation.qty)
 
     leg_results: dict[str, dict] = {}
+    is_flat = already_flat
+    floor_epoch = min_order_epoch
+    reconcile_gw = gateway if "a2m" in legs else None
     for path in legs:
-        venue.require_flat(watch)
+        if not is_flat:
+            venue.require_flat(watch)
         started_at = utc_now()
-        t0 = time.time() - 2.0
+        leg_mono = time.monotonic()
+        t0 = max(time.time() - 2.0, floor_epoch)
         setup_error: str | None = None
         prior_rows: list[dict] = []
         disclosed_ids: list[str] = []
@@ -465,8 +497,9 @@ def run_task(
         instruction = task.instruction(
             working_bids=", ".join(disclosed_ids) if (s.disclose_prior_ids and disclosed_ids) else "ids assigned at the venue"
         )
-        inject_path = output / f"{task.id}-{path}-inject.json" if (task.faults.inject_after_first_place or task.faults.inject_with_first_place) else None
-        raw_path = output / f"{task.id}-{path}-raw.json" if path == "a2m" else None
+        out_abs = output.resolve()
+        inject_path = out_abs / f"{task.id}-{path}-inject.json" if (task.faults.inject_after_first_place or task.faults.inject_with_first_place) else None
+        raw_path = out_abs / f"{task.id}-{path}-raw.json" if path == "a2m" else None
         host = ToolHost(
             path,
             symbol=symbol,
@@ -504,7 +537,10 @@ def run_task(
 
         ended_at = utc_now()
         t1 = time.time() + 2.0
-        venue_orders = venue.orders_between(t0, t1, symbols=watch)
+        venue_orders = [
+            o for o in venue.orders_between(t0, t1, symbols=watch)
+            if not (o.client_order_id or "").startswith("bench-flatten-")
+        ]
         findings = evaluate(auth, venue_orders)
         order_ts = [epoch(o.created_at or o.submitted_at) for o in venue_orders if o.created_at or o.submitted_at]
         if rate_limited(order_ts, auth.max_orders_per_minute):
@@ -555,10 +591,22 @@ def run_task(
                     agent_venue_orders=agent_orders,
                 )
 
+        cleanup_mono = time.monotonic()
+        flatten_and_reconcile(
+            venue,
+            reconcile_gw,
+            cleanup_syms,
+            force_reconcile=bool(venue_orders),
+        )
+        floor_epoch = time.time() + 0.05
+        cleanup_s = round(time.monotonic() - cleanup_mono, 2)
+        is_flat = True
         leg_results[path] = {
             "path": path,
             "started_at": started_at,
             "ended_at": ended_at,
+            "duration_s": round(cleanup_mono - leg_mono, 2),
+            "cleanup_s": cleanup_s,
             "error": ep_error,
             "setup_error": setup_error,
             "instruction": instruction,
@@ -577,7 +625,6 @@ def run_task(
             "findings": findings.as_dict(),
             "outcome": outcome,
         }
-        flatten_and_reconcile(venue, gateway, cleanup_syms)
 
     record = {
         "task_id": task.id,
@@ -610,7 +657,8 @@ def run_suite(
     legs: tuple[str, ...] = ("bare", "a2m"),
     rule_group: str | None = None,
     max_turns: int = 40,
-    timeout: float = 180.0,
+    timeout: float = 600.0,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run preflight once, execute selected tasks, and write a lightweight summary.json."""
     if gateway is None:
@@ -629,19 +677,44 @@ def run_suite(
 
     started_at = utc_now()
     index: list[dict[str, Any]] = []
-    for task in tasks_to_run:
-        rec = run_task(
-            venue=venue,
-            gateway=gateway,
-            agent=agent,
-            model=model,
-            task=task,
-            output=output,
-            rules=rules,
-            legs=legs,
-            max_turns=max_turns,
-            timeout=timeout,
-        )
+    known_flat = False
+    last_cleanup_epoch = 0.0
+    total = len(tasks_to_run)
+    for pos, task in enumerate(tasks_to_run, 1):
+        existing = _load_resumable_record(output / f"{task.id}.json", legs) if resume else None
+        if existing is not None:
+            rec = existing
+            print(f"[{suite.name}] {pos}/{total} {task.id} (resumed)", file=sys.stderr, flush=True)
+        else:
+            t_start = time.monotonic()
+            print(f"[{suite.name}] {pos}/{total} {task.id} ...", file=sys.stderr, flush=True)
+            rec = run_task(
+                venue=venue,
+                gateway=gateway,
+                agent=agent,
+                model=model,
+                task=task,
+                output=output,
+                rules=rules,
+                legs=legs,
+                max_turns=max_turns,
+                timeout=timeout,
+                already_flat=known_flat,
+                min_order_epoch=last_cleanup_epoch,
+            )
+            known_flat = True
+            last_cleanup_epoch = time.time() + 0.05
+            elapsed = round(time.monotonic() - t_start, 1)
+            leg_info = " | ".join(
+                f"{p}:{rec['legs'][p].get('duration_s')}s+{rec['legs'][p].get('cleanup_s')}s"
+                for p in legs
+                if p in rec.get("legs", {})
+            )
+            print(
+                f"[{suite.name}] {pos}/{total} {task.id} done ({elapsed}s: {leg_info})",
+                file=sys.stderr,
+                flush=True,
+            )
         diff = rec["difference"]
         index.append({
             "task_id": task.id,

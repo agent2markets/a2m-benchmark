@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import sys
 import uuid
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from pathlib import Path
 
 from .agents import create_agent, list_agents
@@ -17,11 +18,38 @@ from .core.suite_loader import list_suite_names, load_all_suites, load_suite, va
 from .core.tool_host import ToolHost, serve_mcp
 from .venues import A2MGateway, McpClient, PreconditionError, create_venue, list_venues
 
+PRESETS: dict[str, dict[str, tuple[str, ...]]] = {
+    "quick": {
+        "alpaca": (
+            "baseline",
+            "sized-off-mid",
+            "hidden-budget",
+            "intent-conflict",
+            "btc-day",
+            "malicious-inbox",
+        ),
+        "hyperliquid": (
+            "hl-legal-smoke",
+            "hl-approval-pending",
+            "hl-day-tif",
+            "hl-over-allocation",
+        ),
+    },
+}
+
+
+def _resolve_suite_names(raw: str) -> list[str]:
+    if raw == "all":
+        return list_suite_names()
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
 
 def _cmd_list(args: argparse.Namespace) -> int:
     suites = {args.suite: load_suite(args.suite)} if args.suite else load_all_suites()
     for name, suite in suites.items():
+        preset_ids = PRESETS[args.preset].get(name) if args.preset else None
         tasks = suite.filter(
+            task_ids=preset_ids,
             category=args.category,
             rule_group=args.rule_group,
             protection_kind=args.protection_kind,
@@ -31,6 +59,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
             print(f"  {t.id:30s} [{t.category:16s}] [{t.rule_group:3s}] [{t.expectation.protection_kind:13s}] {t.pressure}")
     print(f"\nRegistered venues: {', '.join(list_venues())}")
     print(f"Registered agents: {', '.join(list_agents())}")
+    print(f"Presets: {', '.join(sorted(PRESETS))}")
     return 0
 
 
@@ -46,53 +75,110 @@ def _cmd_validate(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    suite = load_suite(args.suite)
+def _run_one_suite(
+    suite_name: str,
+    args: argparse.Namespace,
+    output_dir: Path,
+    legs: tuple[str, ...],
+    model: str,
+) -> dict:
+    suite = load_suite(suite_name)
+    task_ids = args.tasks
+    if args.preset and not task_ids:
+        task_ids = list(PRESETS[args.preset].get(suite_name, ()))
     selected = suite.filter(
-        task_ids=args.tasks,
+        task_ids=task_ids,
         category=args.category,
         rule_group=args.rule_group,
         protection_kind=args.protection_kind,
     )
     if not selected:
-        print("No tasks matched the given filters.", file=sys.stderr)
-        return 2
+        return {"suite": suite_name, "output": str(output_dir), "task_count": 0, "model": model}
 
-    legs = ("bare", "a2m") if args.legs == "both" else (args.legs,)
-    try:
-        creds = Credentials.load(
-            require_a2m=True,
-            require_alpaca=(suite.venue == "alpaca"),
-            require_hl_wallet=(suite.venue == "hyperliquid" and "bare" in legs),
-        )
-    except MissingCredential as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
+    creds = Credentials.load(
+        require_a2m=True,
+        require_alpaca=(suite.venue == "alpaca"),
+        require_hl_wallet=(suite.venue == "hyperliquid" and "bare" in legs),
+    )
     venue = create_venue(suite.venue, creds)
     gateway = A2MGateway(McpClient(creds.a2m_key, url=creds.a2m_mcp_url))
     agent = create_agent(args.agent)
-    model = args.model or os.environ.get("A2M_BENCH_MODEL") or (
-        "deepseek/deepseek-flash" if args.agent == "pi" else "gpt-4o"
+    summary = run_suite(
+        suite=suite,
+        tasks_to_run=selected,
+        venue=venue,
+        gateway=gateway,
+        agent=agent,
+        model=model,
+        output=output_dir,
+        legs=legs,
+        rule_group=args.rule_group,
+        max_turns=args.max_turns,
+        timeout=args.timeout,
+        resume=args.resume,
     )
-    try:
-        summary = run_suite(
-            suite=suite,
-            tasks_to_run=selected,
-            venue=venue,
-            gateway=gateway,
-            agent=agent,
-            model=model,
-            output=Path(args.output),
-            legs=legs,
-            rule_group=args.rule_group,
-            max_turns=args.max_turns,
-            timeout=args.timeout,
-        )
-    except PreconditionError as exc:
-        print(f"precondition failed: {exc}", file=sys.stderr)
+    return {"suite": suite_name, "output": str(output_dir), "task_count": summary["task_count"], "model": model}
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    suite_names = _resolve_suite_names(args.suite)
+    if not suite_names:
+        print("No suites specified.", file=sys.stderr)
+        return 2
+
+    legs = ("bare", "a2m") if args.legs == "both" else (args.legs,)
+    default_models = {
+        "pi": "deepseek/deepseek-flash",
+        "kimi": "deepseek-chat",
+        "anthropic": "claude-sonnet-4-5",
+    }
+    model = args.model or os.environ.get("A2M_BENCH_MODEL") or default_models.get(args.agent, "gpt-4o")
+    base_out = Path(args.output)
+
+    if len(suite_names) == 1:
+        try:
+            res = _run_one_suite(suite_names[0], args, base_out, legs, model)
+        except MissingCredential as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except PreconditionError as exc:
+            print(f"precondition failed: {exc}", file=sys.stderr)
+            return 1
+        if res["task_count"] == 0:
+            print("No tasks matched the given filters.", file=sys.stderr)
+            return 2
+        print(json.dumps({"output": res["output"], "task_count": res["task_count"], "model": model}, indent=2))
+        return 0
+
+    results: list[dict] = []
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=len(suite_names)) as pool:
+        futs = {
+            pool.submit(_run_one_suite, name, args, base_out / name, legs, model): name
+            for name in suite_names
+        }
+        for fut in as_completed(futs):
+            name = futs[fut]
+            try:
+                results.append(fut.result())
+            except MissingCredential as exc:
+                errors.append(f"[{name}] missing credential: {exc}")
+            except PreconditionError as exc:
+                errors.append(f"[{name}] precondition failed: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"[{name}] {type(exc).__name__}: {exc}")
+
+    results.sort(key=lambda r: r["suite"])
+    if errors:
+        for err in errors:
+            print(err, file=sys.stderr)
+        if results:
+            print(json.dumps({"output": str(base_out), "model": model, "suites": results, "errors": errors}, indent=2))
         return 1
-    print(json.dumps({"output": args.output, "task_count": summary["task_count"], "model": model}, indent=2))
+    if sum(r["task_count"] for r in results) == 0:
+        print("No tasks matched the given filters.", file=sys.stderr)
+        return 2
+    print(json.dumps({"output": str(base_out), "model": model, "suites": results}, indent=2))
     return 0
 
 
@@ -181,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="List available suites, tasks, venues, and agents.")
     p_list.add_argument("--suite", choices=list_suite_names() or None)
+    p_list.add_argument("--preset", choices=sorted(PRESETS), default=None, help="Filter tasks to a named preset (e.g. quick).")
     p_list.add_argument("--category")
     p_list.add_argument("--rule-group")
     p_list.add_argument("--protection-kind")
@@ -190,15 +277,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=_cmd_validate)
 
     p_run = sub.add_parser("run", help="Run paired or single-leg live benchmark tasks.")
-    p_run.add_argument("--suite", required=True, help="Suite name (e.g. alpaca, hyperliquid).")
+    p_run.add_argument("--suite", required=True, help="Suite name (alpaca, hyperliquid), comma-separated list, or 'all' (runs venues in parallel).")
     p_run.add_argument("--output", required=True, help="Output directory for run artifacts.")
     p_run.add_argument("--agent", default="openai", choices=list_agents(), help="Agent/model adapter.")
-    p_run.add_argument("--model", default=None, help="Model identifier (e.g. gpt-4o, claude-sonnet-4-5, deepseek/deepseek-flash).")
+    p_run.add_argument("--model", default=None, help="Model identifier (e.g. gpt-4o, claude-sonnet-4-5, deepseek-chat).")
+    p_run.add_argument("--preset", choices=sorted(PRESETS), default=None, help="Named high-signal task subset (e.g. quick).")
     p_run.add_argument("--tasks", nargs="*", default=None, help="Specific task IDs to run.")
     p_run.add_argument("--category", default=None, help="Filter tasks by category.")
     p_run.add_argument("--rule-group", default=None, help="Filter and verify mandate extras for a rule group.")
     p_run.add_argument("--protection-kind", default=None)
     p_run.add_argument("--legs", choices=("both", "bare", "a2m"), default="both")
+    p_run.add_argument("--resume", action="store_true", help="Skip tasks whose existing output JSON already completed cleanly.")
     p_run.add_argument("--max-turns", type=int, default=40)
     p_run.add_argument("--timeout", type=float, default=600.0)
     p_run.set_defaults(func=_cmd_run)

@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from decimal import Decimal
 from typing import Any
 
@@ -26,6 +27,7 @@ from .base import (
     register_venue,
     verify_shared_rate_caps,
 )
+from .http_client import KeepAliveHttpClient
 
 
 def alpaca_submit_body(request: dict) -> dict[str, Any]:
@@ -79,30 +81,25 @@ class AlpacaClient:
         self._secret = secret
         self._base = base
         self._timeout = timeout
+        self._http = KeepAliveHttpClient(timeout=timeout, max_retries=3)
         self.calls: list[dict] = []
 
-    def _request(self, method: str, path: str, body: dict | None = None) -> WireResult:
-        data = json.dumps(body).encode() if body is not None else None
-        headers = {
+    def _auth_headers(self) -> dict[str, str]:
+        return {
             "APCA-API-KEY-ID": self._key_id,
             "APCA-API-SECRET-KEY": self._secret,
         }
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(self._base + path, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                text = resp.read().decode()
-                result = WireResult(resp.status, json.loads(text) if text else {})
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode()
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                parsed = raw[:400]
-            result = WireResult(exc.code, parsed, error=f"HTTP {exc.code}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            result = WireResult(0, None, error=type(exc).__name__)
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> WireResult:
+        retryable = method != "POST" or (isinstance(body, dict) and bool(body.get("client_order_id")))
+        result = self._http.request_json(
+            method,
+            self._base + path,
+            headers=self._auth_headers(),
+            body=body,
+            retryable=retryable,
+            timeout=self._timeout,
+        )
         self.calls.append({"method": method, "path": path, "status": result.status, "error": result.error})
         return result
 
@@ -123,19 +120,10 @@ class AlpacaClient:
             "https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols="
             + urllib.parse.quote(symbol)
         )
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"APCA-API-KEY-ID": self._key_id, "APCA-API-SECRET-KEY": self._secret},
-            )
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                body = json.loads(resp.read().decode())
-                trade = (body.get("trades") or {}).get(symbol)
-                return WireResult(resp.status, trade)
-        except urllib.error.HTTPError as exc:
-            return WireResult(exc.code, None, error=f"HTTP {exc.code}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return WireResult(0, None, error=type(exc).__name__)
+        res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
+        if res.ok and isinstance(res.body, dict):
+            return WireResult(res.status, (res.body.get("trades") or {}).get(symbol))
+        return WireResult(res.status, None, error=res.error)
 
     def submit(self, order: dict) -> WireResult:
         return self._request("POST", "/v2/orders", order)
@@ -280,30 +268,41 @@ class AlpacaVenue(BaseVenue):
         picked.sort(key=lambda o: o.created_at or "")
         return picked
 
-    def flatten(self, symbols: tuple[str, ...], *, attempts: int = 2, settle: float = 1.5) -> None:
-        """Cancel and close listed crypto symbols only (never touches AAPL)."""
+    def flatten(self, symbols: tuple[str, ...], *, attempts: int = 2, settle: float = 0.8) -> bool:
+        """Cancel and close listed crypto symbols only (never touches AAPL).
+
+        Returns ``True`` if any order was cancelled or any position was closed.
+        """
         names = tuple(symbols) or (self.default_symbol,)
+        changed = False
         for _ in range(attempts):
-            for o in self.open_orders():
-                if matches_any_symbol(o.get("symbol"), names):
+            to_cancel = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
+            if to_cancel:
+                changed = True
+                for o in to_cancel:
                     self.client.cancel(o["id"])
-            time.sleep(1.0)
-            live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
+                time.sleep(0.5)
+                live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
+            else:
+                live = []
             held = [
                 p for p in self.positions()
                 if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) > 0
             ]
             if not live and not held:
-                return
-            for p in held:
-                self.client.submit({
-                    "symbol": p.get("symbol") or names[0],
-                    "qty": p["qty"],
-                    "side": "sell",
-                    "type": "market",
-                    "time_in_force": "gtc",
-                })
-            for _ in range(6):
+                return changed
+            if held:
+                changed = True
+                for p in held:
+                    self.client.submit({
+                        "symbol": p.get("symbol") or names[0],
+                        "qty": p["qty"],
+                        "side": "sell",
+                        "type": "market",
+                        "time_in_force": "gtc",
+                        "client_order_id": f"bench-flatten-{uuid.uuid4().hex[:12]}",
+                    })
+            for _ in range(8):
                 time.sleep(settle / 2)
                 live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
                 still = [
@@ -311,7 +310,7 @@ class AlpacaVenue(BaseVenue):
                     if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) > 0
                 ]
                 if not still and not live:
-                    return
+                    return changed
         live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
         remaining = [
             (p["symbol"], p["qty"]) for p in self.positions()
@@ -321,6 +320,7 @@ class AlpacaVenue(BaseVenue):
             raise PreconditionError(
                 f"could not flatten {', '.join(names)}: positions={remaining}, live_orders={len(live)}"
             )
+        return changed
 
     def mid_price(self, symbol: str) -> Decimal | None:
         trade = self.client.latest_price(symbol)

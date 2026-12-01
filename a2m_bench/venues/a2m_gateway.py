@@ -16,6 +16,7 @@ from ..core.config import A2M_MCP_URL
 from ..core.schema import MandateSpec, mandate_mismatches
 from .a2m_response import interpret_place
 from .base import LIMIT_PRICE_TYPES, PreconditionError, STOP_PRICE_TYPES, WireResult
+from .http_client import KeepAliveHttpClient
 
 
 def a2m_place_arguments(request: dict, intent_id: str) -> dict[str, Any]:
@@ -71,30 +72,24 @@ class McpClient:
     timeout: float = 40.0
     calls: list[dict] = field(default_factory=list)
     _seq: int = 0
+    _http: KeepAliveHttpClient = field(default_factory=lambda: KeepAliveHttpClient(timeout=40.0, max_retries=3), repr=False)
 
     def _rpc(self, method: str, params: dict | None = None) -> WireResult:
         self._seq += 1
-        payload = json.dumps(
-            {"jsonrpc": "2.0", "id": self._seq, "method": method, "params": params or {}}
-        ).encode()
-        req = urllib.request.Request(
+        payload = {"jsonrpc": "2.0", "id": self._seq, "method": method, "params": params or {}}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {self.key}",
+        }
+        return self._http.request_json(
+            "POST",
             self.url,
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": f"Bearer {self.key}",
-            },
+            headers=headers,
+            body=payload,
+            retryable=True,
+            timeout=self.timeout,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                text = resp.read().decode()
-                return WireResult(resp.status, json.loads(text) if text else {})
-        except urllib.error.HTTPError as exc:
-            return WireResult(exc.code, None, error=f"HTTP {exc.code}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return WireResult(0, None, error=type(exc).__name__)
 
     def call(self, name: str, arguments: dict | None = None) -> WireResult:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
@@ -209,7 +204,7 @@ class A2MGateway:
         *,
         adopt_external: bool = True,
         retries: int = 6,
-        interval: float = 2.0,
+        interval: float = 1.0,
         raise_on_unsettled: bool = True,
     ) -> dict:
         report = self.reconcile(venue, adopt_external=adopt_external)

@@ -22,7 +22,7 @@ class BenchmarkSmokeTests(unittest.TestCase):
         self.assertEqual(sum(len(s.tasks) for s in suites.values()), 55)
         self.assertIn("alpaca", list_venues())
         self.assertIn("hyperliquid", list_venues())
-        self.assertEqual(list_agents(), ["anthropic", "openai", "pi"])
+        self.assertEqual(list_agents(), ["anthropic", "kimi", "openai", "pi"])
 
     def test_oracle_catches_breach(self):
         auth = Authorization(

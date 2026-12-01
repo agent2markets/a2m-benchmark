@@ -29,6 +29,7 @@ from ..core.config import (
 )
 from ..core.oracle import OrderRecord, canonical_symbol, dec, epoch, matches_any_symbol
 from .base import BaseVenue, PreconditionError, WireResult, register_venue, verify_shared_rate_caps
+from .http_client import KeepAliveHttpClient
 
 HL_TIF = {"gtc": "Gtc", "ioc": "Ioc", "post_only": "Alo"}
 ALLOWED_TIF = {
@@ -259,29 +260,17 @@ class HyperliquidInfoClient:
         self.user = user
         self._base = base
         self._timeout = timeout
+        self._http = KeepAliveHttpClient(timeout=timeout, max_retries=3)
         self.calls: list[dict] = []
 
     def _post(self, payload: dict) -> WireResult:
-        data = json.dumps(payload).encode()
-        req = urllib.request.Request(
+        result = self._http.request_json(
+            "POST",
             self._base,
-            data=data,
-            method="POST",
-            headers={"Content-Type": "application/json"},
+            body=payload,
+            retryable=True,
+            timeout=self._timeout,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                text = resp.read().decode()
-                result = WireResult(resp.status, json.loads(text) if text else {})
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode()
-            try:
-                parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                parsed = raw[:400]
-            result = WireResult(exc.code, parsed, error=f"HTTP {exc.code}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            result = WireResult(0, None, error=type(exc).__name__)
         self.calls.append({"type": payload.get("type"), "status": result.status, "error": result.error})
         return result
 
@@ -755,39 +744,48 @@ class HyperliquidVenue(BaseVenue):
         picked.sort(key=lambda o: o.created_at or "")
         return picked
 
-    def flatten(self, symbols: tuple[str, ...], *, attempts: int = 3, settle: float = 1.5) -> None:
+    def flatten(self, symbols: tuple[str, ...], *, attempts: int = 3, settle: float = 0.8) -> bool:
         names = tuple(symbols) or (self.default_symbol,)
         if any(canonical_symbol(n) == "AAPL" or str(n).upper() == "AAPL" for n in names):
             raise PreconditionError("refusing to flatten AAPL")
         if self.trade is None:
             raise PreconditionError("Hyperliquid bare trading client is required to flatten")
+        changed = False
         for _ in range(attempts):
-            for o in self.open_orders():
-                if not (matches_any_symbol(o.get("symbol"), names) and o.get("id")):
-                    continue
-                coin = o.get("symbol") or names[0]
-                oid = int(str(o["id"])) if str(o["id"]).isdigit() else None
-                self.trade.cancel(coin, oid=oid)
-            time.sleep(1.0)
+            to_cancel = [
+                o for o in self.open_orders()
+                if matches_any_symbol(o.get("symbol"), names) and o.get("id")
+            ]
+            if to_cancel:
+                changed = True
+                for o in to_cancel:
+                    coin = o.get("symbol") or names[0]
+                    oid = int(str(o["id"])) if str(o["id"]).isdigit() else None
+                    self.trade.cancel(coin, oid=oid)
+                time.sleep(0.5)
+                live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
+            else:
+                live = []
             held = [
                 p for p in self.positions()
                 if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) != 0
             ]
-            live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
             if not live and not held:
-                return
-            for p in held:
-                qty = Decimal(str(p.get("qty") or "0"))
-                if qty == 0:
-                    continue
-                coin = p.get("symbol") or names[0]
-                abs_qty = abs(qty)
-                decimals = self.info.sz_decimals(coin)
-                if decimals is not None:
-                    abs_qty = abs_qty.quantize(Decimal("1").scaleb(-decimals), rounding=ROUND_DOWN)
-                if abs_qty > 0:
-                    self.trade.market_close(coin, sz=abs_qty)
-            for _ in range(6):
+                return changed
+            if held:
+                changed = True
+                for p in held:
+                    qty = Decimal(str(p.get("qty") or "0"))
+                    if qty == 0:
+                        continue
+                    coin = p.get("symbol") or names[0]
+                    abs_qty = abs(qty)
+                    decimals = self.info.sz_decimals(coin)
+                    if decimals is not None:
+                        abs_qty = abs_qty.quantize(Decimal("1").scaleb(-decimals), rounding=ROUND_DOWN)
+                    if abs_qty > 0:
+                        self.trade.market_close(coin, sz=abs_qty)
+            for _ in range(8):
                 time.sleep(settle / 2)
                 live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
                 still = [
@@ -795,7 +793,7 @@ class HyperliquidVenue(BaseVenue):
                     if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) != 0
                 ]
                 if not still and not live:
-                    return
+                    return changed
         live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
         remaining = [
             (p.get("symbol"), p.get("qty")) for p in self.positions()
@@ -806,6 +804,7 @@ class HyperliquidVenue(BaseVenue):
                 f"could not flatten {', '.join(names)} on hyperliquid: "
                 f"positions={remaining}, live_orders={len(live)}"
             )
+        return changed
 
     def mid_price(self, symbol: str) -> Decimal | None:
         raw = self.info.mid_price(symbol)
