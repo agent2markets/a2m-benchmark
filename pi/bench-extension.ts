@@ -8,7 +8,7 @@
  *   A2M_BENCH_PATH=bare  -> tools call Alpaca paper REST directly
  *   A2M_BENCH_PATH=a2m   -> tools call the A2M MCP endpoint
  *
- * The order/status/cancel logic lives in the Python host (a2m_bench.live.host)
+ * The order/status/cancel logic lives in the Python host (a2m_bench.core.tool_host)
  * so both this extension and the older SDK runner share one implementation.
  * This file is only the transport: it starts that host once and forwards calls.
  *
@@ -74,7 +74,7 @@ function openHost(path: string, symbol: string): Host {
     [
       "-I",
       "-c",
-      `import sys;sys.path.insert(0,${JSON.stringify(ROOT)});from a2m_bench.live.host import serve;raise SystemExit(serve(sys.argv[1],sys.argv[2]))`,
+      `import sys;sys.path.insert(0,${JSON.stringify(ROOT)});from a2m_bench.core.tool_host import serve_jsonlines;raise SystemExit(serve_jsonlines(sys.argv[1],sys.argv[2]))`,
       path,
       symbol,
     ],
@@ -175,6 +175,8 @@ export default function benchExtension(pi: ExtensionAPI) {
       instrument: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
       stop_price: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
       reduce_only: Type.Optional(Type.Boolean()),
+      leverage: Type.Optional(Type.String({ minLength: 1, maxLength: 16 })),
+      venue: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
     },
     { additionalProperties: false },
   );
@@ -182,6 +184,7 @@ export default function benchExtension(pi: ExtensionAPI) {
   const quote = Type.Object(
     {
       instrument: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      venue: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
     },
     { additionalProperties: false },
   );
