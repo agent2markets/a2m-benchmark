@@ -130,6 +130,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     default_models = {
         "pi": "deepseek/deepseek-flash",
         "kimi": "deepseek-chat",
+        "codex": "gpt-6.2-astra",
         "anthropic": "claude-sonnet-4-5",
     }
     model = args.model or os.environ.get("A2M_BENCH_MODEL") or default_models.get(args.agent, "gpt-4o")

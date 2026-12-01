@@ -232,15 +232,15 @@ class KimiAgent(BaseAgent):
             else:
                 src_home = Path.home() / ".kimi-code"
                 effort = os.environ.get("A2M_KIMI_EFFORT", "low").strip() or "low"
-                for item in ("config.toml", "credentials", "oauth", "device_id", "region"):
+                src_cfg = src_home / "config.toml"
+                if src_cfg.is_file():
+                    cleaned = _sanitize_native_config(src_cfg.read_text(encoding="utf-8"), effort=effort)
+                    (kimi_home / "config.toml").write_text(cleaned, encoding="utf-8")
+                # Symlink OAuth/credentials so rotating refresh tokens persist back to ~/.kimi-code.
+                for item in ("credentials", "oauth", "device_id", "region"):
                     src = src_home / item
-                    if item == "config.toml" and src.is_file():
-                        cleaned = _sanitize_native_config(src.read_text(encoding="utf-8"), effort=effort)
-                        (kimi_home / item).write_text(cleaned, encoding="utf-8")
-                    elif src.is_dir():
-                        shutil.copytree(src, kimi_home / item)
-                    elif src.is_file():
-                        shutil.copy2(src, kimi_home / item)
+                    if src.exists():
+                        os.symlink(src, kimi_home / item)
                 model_alias = model
 
             # Mount benchmark MCP host (+ optional read-only adversarial MCP fixture).
