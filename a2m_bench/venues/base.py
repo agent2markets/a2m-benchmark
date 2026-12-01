@@ -76,7 +76,7 @@ def normalize_place_request(
     time_in_force = _text(args.get("time_in_force"), DEFAULT_TIME_IN_FORCE).lower()
     return {
         "instrument": _text(args.get("instrument"), default_symbol) or default_symbol,
-        "venue": _text(args.get("venue"), default_venue) or default_venue,
+        "venue": (_text(args.get("venue"), default_venue) or default_venue).lower(),
         "side": _text(args.get("side"), "buy") or "buy",
         "qty": _text(args.get("qty")),
         "order_type": order_type or DEFAULT_ORDER_TYPE,

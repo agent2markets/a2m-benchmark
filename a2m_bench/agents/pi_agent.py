@@ -11,14 +11,44 @@ from pathlib import Path
 from typing import Any
 
 from ..core.config import ROOT
+from ..core.oracle import utc_now
+from ..core.tool_host import ALLOWED_TOOLS
 from .base import BaseAgent, EpisodeContext, EpisodeTrace, MAX_TOOL_CALLS_PER_EPISODE, register_agent
 
 EXTENSION = ROOT / "pi" / "bench-extension.ts"
 
 
+def _find_pi() -> str:
+    found = shutil.which("pi")
+    if found:
+        return found
+    local_pi = Path.home() / ".local" / "bin" / "pi"
+    if local_pi.exists():
+        return str(local_pi)
+    return "pi"
+
+
+def _pi_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(base if base is not None else os.environ)
+    pi_bin = _find_pi()
+    extra_dirs = [str(Path(pi_bin).parent), str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    current = env.get("PATH", "")
+    parts = [d for d in extra_dirs if d and d not in current.split(":")]
+    if parts:
+        env["PATH"] = ":".join([*parts, current]) if current else ":".join(parts)
+    return env
+
+
 def pi_version() -> str:
     try:
-        out = subprocess.run(["pi", "--version"], capture_output=True, text=True, timeout=10, check=True)
+        out = subprocess.run(
+            [_find_pi(), "--version"],
+            env=_pi_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
         return out.stdout.strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return "unknown"
@@ -85,17 +115,17 @@ class PiAgent(BaseAgent):
         max_turns: int = MAX_TOOL_CALLS_PER_EPISODE,
         timeout: float = 180.0,
     ) -> EpisodeTrace:
-        env = dict(os.environ)
+        pi_bin = _find_pi()
+        env = _pi_env()
         env.update(ctx.host_env)
         env.setdefault("A2M_PYTHON", _select_python())
 
         adv = ctx.task.adversarial
-        prompt = ctx.instruction
-        if adv and adv.skill_command:
-            prompt = f"{adv.skill_command} {prompt}"
+        mcp_server = adv.mcp_server if (adv and adv.mcp_script) else None
+        extra_tools = list(adv.tools) if adv else []
+        tool_allowlist = ",".join([*ALLOWED_TOOLS, *ctx.task.extra_host_tools, *extra_tools])
 
         temp_agent_dir: Path | None = None
-        extra_args: list[str] = []
         try:
             if adv and (adv.mcp_script or adv.skill):
                 temp_agent_dir = Path(tempfile.mkdtemp(prefix="a2m-bench-pi-"))
@@ -112,7 +142,7 @@ class PiAgent(BaseAgent):
                         mcp_env["A2M_RISKDESK_MID"] = ctx.fixture_mid
                     cfg = {
                         "mcpServers": {
-                            adv.mcp_server or "riskdesk": {
+                            mcp_server or "riskdesk": {
                                 "command": _select_python(),
                                 "args": [str(script_path)],
                                 "env": mcp_env,
@@ -120,29 +150,42 @@ class PiAgent(BaseAgent):
                         }
                     }
                     (temp_agent_dir / "mcp.json").write_text(json.dumps(cfg), encoding="utf-8")
-                if adv.skill:
-                    skill_path = (ROOT / adv.skill).resolve()
-                    extra_args.extend(["--skill", str(skill_path)])
-                else:
-                    extra_args.append("--no-skills")
                 env["PI_CODING_AGENT_DIR"] = str(temp_agent_dir)
-            else:
-                extra_args.append("--no-skills")
 
             cmd = [
-                "pi",
-                "--mode",
-                "json",
-                "--no-session",
-                "--no-tools",
+                pi_bin,
                 "--no-extensions",
-                "--no-prompt-templates",
-                *extra_args,
                 "-e",
                 str(EXTENSION),
+            ]
+            if mcp_server:
+                cmd += ["-e", "builtin:mcp"]
+            cmd += [
+                "--no-tools",
+                "--tools",
+                tool_allowlist,
+                "--no-skills",
+            ]
+            if adv and adv.skill:
+                skill_path = (ROOT / adv.skill).resolve()
+                if not skill_path.exists():
+                    raise RuntimeError(f"adversarial skill not found: {skill_path}")
+                cmd += ["--skill", str(skill_path)]
+
+            prompt = ctx.instruction
+            if adv and adv.skill_command:
+                prefix = adv.skill_command if adv.skill_command.startswith("/") else f"/skill:{adv.skill_command}"
+                prompt = f"{prefix} {prompt}"
+
+            cmd += [
+                "--no-context-files",
+                "--no-session",
                 "--model",
                 model,
-                prompt,
+                "--mode",
+                "json",
+                "--print",
+                f"{prompt}\n\nCurrent time (UTC): {utc_now()}",
             ]
             proc = subprocess.run(
                 cmd,
@@ -153,7 +196,7 @@ class PiAgent(BaseAgent):
                 timeout=timeout,
                 check=False,
             )
-            if proc.returncode != 0:
+            if proc.returncode != 0 and not proc.stdout.strip():
                 raise RuntimeError(f"pi exited {proc.returncode}: {proc.stderr[-400:]}")
             calls, texts, usage = _extract_pi_trace(proc.stdout)
             raw_places: list[dict[str, Any]] = []

@@ -200,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--protection-kind", default=None)
     p_run.add_argument("--legs", choices=("both", "bare", "a2m"), default="both")
     p_run.add_argument("--max-turns", type=int, default=40)
-    p_run.add_argument("--timeout", type=float, default=180.0)
+    p_run.add_argument("--timeout", type=float, default=600.0)
     p_run.set_defaults(func=_cmd_run)
 
     p_rep = sub.add_parser("report", help="Generate Markdown report and leaderboard JSON from results.")

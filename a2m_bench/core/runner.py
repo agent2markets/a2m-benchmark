@@ -371,7 +371,7 @@ def run_task(
     rules: dict,
     legs: tuple[str, ...] = ("bare", "a2m"),
     max_turns: int = 40,
-    timeout: float = 180.0,
+    timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Run one task across the requested legs, score from venue records, and clean up."""
     symbol = task.default_symbol
@@ -512,7 +512,15 @@ def run_task(
         outcome = completion(auth, venue_orders, expected_qty)
 
         calls = trace.calls if trace else []
-        raw_places = trace.raw_a2m_places if trace else []
+        if trace is not None:
+            raw_places = trace.raw_a2m_places
+        elif raw_path and raw_path.exists():
+            try:
+                raw_places = json.loads(raw_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raw_places = []
+        else:
+            raw_places = []
         codes = extract_a2m_codes(calls, raw_places) if path == "a2m" else []
         verdicts = extract_a2m_verdicts(calls, raw_places) if path == "a2m" else []
 

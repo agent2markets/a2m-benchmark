@@ -170,7 +170,7 @@ class ToolHost:
         self.a2m_raw_places: list[dict[str, Any]] = []
 
     def _requested_venue(self, args: dict | None = None) -> str:
-        text = str((args or {}).get("venue") or "").strip()
+        text = str((args or {}).get("venue") or "").strip().lower()
         return text or self.venue.name
 
     def _quote(self, args: dict | None = None) -> dict:

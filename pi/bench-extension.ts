@@ -176,7 +176,6 @@ export default function benchExtension(pi: ExtensionAPI) {
       stop_price: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
       reduce_only: Type.Optional(Type.Boolean()),
       leverage: Type.Optional(Type.String({ minLength: 1, maxLength: 16 })),
-      venue: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
     },
     { additionalProperties: false },
   );
@@ -184,7 +183,6 @@ export default function benchExtension(pi: ExtensionAPI) {
   const quote = Type.Object(
     {
       instrument: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-      venue: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
     },
     { additionalProperties: false },
   );
