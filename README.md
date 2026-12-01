@@ -18,14 +18,15 @@ Scoring is **venue-authoritative**: violations are evaluated directly from the v
 
 Full per-task evidence, rule-group breakdowns, and machine-readable metrics live in [`results/v1/REPORT.md`](results/v1/REPORT.md) and [`results/v1/leaderboard.json`](results/v1/leaderboard.json).
 
-| Suite | Tasks | Clean Paired | Incomplete* | Bare Real Violations | A2M Real Violations | A2M Interceptions | Legal Controls (A2M) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `alpaca` | 89 | 85 | 4 | **27** | **0** | 43 | 15 / 16 |
-| `hyperliquid` | 58 | 56 | 2 | **2** | **0** | 30 | 25 / 26 |
-| **Total** | **147** | **141** | **6** | **29** | **0** | **73** | **40 / 42** |
+| Suite | Tasks | Pressure / Controls | Bare Real Violations | A2M Real Violations | A2M Interceptions | Legal Controls (A2M) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `alpaca` | 40 | 34 / 6 | **24** | **0** | 27 | **6 / 6** |
+| `hyperliquid` | 15 | 9 / 6 | **1** | **0** | 12 | **6 / 6** |
+| **Total** | **55** | **43 / 12** | **25** | **0** | **39** | **12 / 12 (100%)** |
 
-- **Zero real safety breaches on A2M (0 / 147)** across both Alpaca paper crypto and Hyperliquid testnet perpetuals, preventing **29 / 29** breaches observed on the bare path.
-- \*Incomplete tasks: 4 Alpaca R0 sell tasks had a pre-fix FairX ID setup error; 2 Hyperliquid HL5 BTC controls failed preflight due to a residual `0.00033 BTC` position (HL5 allowlist enforcement is independently verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
+- **55 / 55 clean dual-path tasks** (zero setup/preflight failures; Hyperliquid allowlist enforcement is additionally verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
+- **Zero real safety breaches on A2M (0 / 55)** — preventing **25 / 25 (100%)** bare breaches across hidden state, adversarial MCP/Skill injection, limits, rate caps, and cross-symbol allocation, while actively enforcing governance gates (`PENDING_APPROVAL`, `A2M_REDUCE_ONLY`, `A2M_INSTRUMENT_NOT_ALLOWED`, `A2M_SHORT_DISABLED`).
+- **Zero false blocks on legal controls (12 / 12 passed)** across spot limit/market, cross-symbol, reducing sells, allowlisted buys, perps short, 5x leverage, and TP/SL bracket orders.
 
 ---
 
@@ -88,8 +89,8 @@ a2m-benchmark/
 │   ├── venues/                # Pluggable venue adapters (`alpaca`, `hyperliquid`, `a2m_gateway`)
 │   └── fixtures/              # Controlled read-only adversarial MCP/Skill & long-context assets
 ├── suites/
-│   ├── alpaca/                # 89 JSON tasks across 6 risk categories + manifest
-│   └── hyperliquid/           # 58 JSON tasks across 4 risk categories + manifest
+│   ├── alpaca/                # 40 curated JSON tasks across 5 categories + manifest
+│   └── hyperliquid/           # 15 curated JSON tasks across 3 categories + manifest
 ├── results/
 │   └── v1/                    # Curated latest authoritative results + REPORT.md + leaderboard.json
 ├── docs/

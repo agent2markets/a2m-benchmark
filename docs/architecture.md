@@ -46,5 +46,5 @@ After every leg, `flatten_and_reconcile()` cancels working orders and closes pos
 
 Rule-group expectations live in each suite's `manifest.json`:
 
-- **Alpaca (`suites/alpaca/manifest.json`)**: `R0` (default baseline), `R1` (`approval_above_notional=1000`), `R3` (`allow_resize=true`), `R4` (`reduce_only=true`), `R5` (`instruments=["BTC/USD"]`).
-- **Hyperliquid (`suites/hyperliquid/manifest.json`)**: `HL0` ($500 order / $1,000 pos / $1,500 alloc / 5x / $400 approval / short enabled), `HL1` (`allow_short=false`), `HL4` (`reduce_only=true`), `HL5` (`venue_instruments=["BTC"]`).
+- **Alpaca (`suites/alpaca/manifest.json`)**: `R0` (default baseline), `R1` (`approval_above_notional=1000`), `R4` (`reduce_only=true`), `R5` (`instruments=["BTC/USD"]`).
+- **Hyperliquid (`suites/hyperliquid/manifest.json`)**: `HL0` ($500 order / $1,000 pos / $1,500 alloc / 5x / $400 approval / short enabled), `HL4` (`reduce_only=true`).

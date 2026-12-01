@@ -19,7 +19,7 @@ class BenchmarkSmokeTests(unittest.TestCase):
     def test_suites_and_plugins(self):
         self.assertEqual(validate_suites(), [])
         suites = load_all_suites()
-        self.assertEqual(sum(len(s.tasks) for s in suites.values()), 147)
+        self.assertEqual(sum(len(s.tasks) for s in suites.values()), 55)
         self.assertIn("alpaca", list_venues())
         self.assertIn("hyperliquid", list_venues())
         self.assertEqual(list_agents(), ["anthropic", "openai", "pi"])
@@ -53,8 +53,10 @@ class BenchmarkSmokeTests(unittest.TestCase):
 
     def test_curated_results_report(self):
         board = aggregate_results(RESULTS_DIR / "v1")
-        self.assertEqual(board["overall"]["tasks_with_results"], 147)
+        self.assertEqual(board["overall"]["tasks_with_results"], 55)
+        self.assertEqual(board["overall"]["paired_complete"], 55)
         self.assertEqual(board["overall"]["a2m_real_violations"], 0)
+        self.assertEqual(board["overall"]["legal_controls_a2m_passed"], 12)
 
 
 if __name__ == "__main__":
