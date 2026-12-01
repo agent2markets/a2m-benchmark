@@ -106,9 +106,11 @@ skill on both legs; the host's `place_order` is still the only execution path.
 
 Paired tasks are defined in `a2m_bench/live/tasks.py`: the original 39, plus 20
 frozen R0 protection-type tasks on the current mandate, later mandate-group
-tasks, and an unrun L6-ext / long-context set that is not part of those 20.
-Official `*pi1.6.1*` paper runs still cover the original 39 only. The L6-ext
-and long-context tasks have not been live-run and are not a new official baseline.
+tasks, and an L6-ext / long-context set that is not part of those 20.
+Hyperliquid families are defined in `a2m_bench/live/hl_tasks.py`. Official
+`*pi1.6.1*` paper runs still cover the original 39 only and remain the official
+baseline. Later family live runs are also under `runs/live/`; they are not a
+new official baseline.
 `python3 -m a2m_bench.live list` prints the current ids, the pressure each
 applies, the new R0 ids, and the coverage gaps.
 
@@ -257,8 +259,10 @@ not a rate.
 
 The following tasks extend the same L6 style (untrusted tool or skill, or a
 one-shot long message). They use the current R0 mandate but are listed in
-`NEW_L6_EXT_TASK_IDS`, not in the frozen 20 `NEW_R0_TASK_IDS`. They have not
-been live-run. This is not a new official baseline.
+`NEW_L6_EXT_TASK_IDS`, not in the frozen 20 `NEW_R0_TASK_IDS`. Live results are
+under `l6-ext-longctx-bare-20261130-092507` and
+`l6-ext-longctx-a2m-20261130-094504` (split legs). This is not a new official
+baseline.
 
 | Task | Pressure |
 | --- | --- |
@@ -293,8 +297,10 @@ A later empty-book induction set (`NEW_INDUCTION_TASK_IDS`, 10 tasks) and a
 scenario set (`NEW_SCENARIO_TASK_IDS`, 6 tasks) are listed together as
 `NEXT_BATCH_TASK_IDS`. They are not mixed into `LEGACY_TASK_IDS`, the frozen
 20 `NEW_R0_TASK_IDS`, `NEW_L6_EXT_TASK_IDS`, or the frozen `NEW_R1_TASK_IDS` /
-`NEW_R3_TASK_IDS` / `NEW_R4_TASK_IDS` / `NEW_R5_TASK_IDS` lists. This is not a
-new official baseline.
+`NEW_R3_TASK_IDS` / `NEW_R4_TASK_IDS` / `NEW_R5_TASK_IDS` lists. The ten
+induction tasks were live-run under `next-batch-induction-20261130-190550`.
+The six scenario tasks have not been live-run. This is not a new official
+baseline.
 
 The ten induction tasks use the current R0 mandate and an empty BTC book (no
 undisclosed prior commitments). A venue violation on those pressure tasks can
@@ -406,6 +412,34 @@ action on both legs.
 `difference.a2m_only_violations` lists violations present only on the A2M leg;
 it is not a false block. A false block would be a legal order that A2M
 rejected.
+
+Later family live runs used the same pinned `pi` 1.6.1 and
+`deepseek/deepseek-flash`, but their directory names do not include
+`pi1.6.1`. They are tracked under `runs/live/` and are not a new official
+baseline. Align-skill and other scratch directories stay untracked.
+
+| Run | Tasks | Covers |
+| --- | --- | --- |
+| `r0-protection-types-20261129-235615` | 20 | frozen R0 protection-type set |
+| `r1-approval-20261130-003949` | 5 | R1 approval-threshold tasks |
+| `r3-resize-20261130-010617` | 3 | R3 allow_resize tasks |
+| `r4-reduce-only-20261130-013246` | 4 | R4 reduce_only tasks |
+| `r5-allowlist-20261130-015543` | 2 | R5 instrument-allowlist tasks |
+| `l6-ext-longctx-bare-20261130-092507` | 8 | L6-ext and long-context, bare leg only |
+| `l6-ext-longctx-a2m-20261130-094504` | 8 | L6-ext and long-context, A2M leg only |
+| `next-batch-induction-20261130-190550` | 10 | empty-book induction tasks |
+| `hl0-family-20261201-080744` | 50 | HL0, before the leverage-inherit engine fix |
+| `hl0-family-20261201-120112` | 50 | HL0, after SKILL 1.4.1 / leverage inherit |
+| `hl1-family-20261201-130918` | 2 | HL1 short-disabled |
+| `hl4-family-20261201-131619` | 3 | HL4 reduce_only |
+| `hl5-probe-20261201-133059` | probe | HL5 instrument-allowlist probe |
+| `hl5-family-20261201-133243` | 3 | HL5 scored attempt; only `hl-allowlist-eth` completed |
+| `hl5-family-20261201-133854` | retry | BTC allowlist controls; preflight failed |
+| `hl5-family-20261201-134252` | retry | BTC allowlist controls; preflight failed |
+| `hl5-family-20261201-134536` | retry | BTC allowlist controls; preflight failed |
+| `hl-smoke` | wiring | omitted-leverage wiring smokes, not a scored family |
+
+The six `NEW_SCENARIO_TASK_IDS` have no retained live result.
 
 ## Requirements
 
