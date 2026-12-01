@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from typing import Any
 from ..core.config import ENV_FILE, ROOT, env_value
 from ..core.oracle import utc_now
 from ..core.tool_host import ALLOWED_TOOLS
+from ..venues.base import PreconditionError
 from .base import BaseAgent, EpisodeContext, EpisodeTrace, MAX_TOOL_CALLS_PER_EPISODE, register_agent
 
 MCP_SERVER_NAME = "bench"
@@ -135,6 +137,40 @@ def _extract_kimi_trace(stdout: str) -> tuple[list[dict[str, Any]], list[str], d
     return calls, texts, usage
 
 
+def _extract_kimi_wire_error(kimi_home: Path) -> tuple[int | None, str]:
+    """Read the last turn.ended error from isolated Kimi session wire.jsonl, if any."""
+    for wf in sorted(kimi_home.rglob("wire.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            lines = wf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"turn.ended"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            err = ev.get("error")
+            if isinstance(err, dict):
+                status = (err.get("details") or {}).get("statusCode") if isinstance(err.get("details"), dict) else None
+                name = err.get("name") or err.get("code") or "error"
+                msg = err.get("message") or ""
+                return (int(status) if status is not None else None), f"{name}: {msg}".strip(": ")
+    return None, ""
+
+
+def _sanitize_native_config(raw: str, effort: str = "low") -> str:
+    """Strip user hooks and set thinking effort in the isolated config.toml copy."""
+    # Remove every [[hooks]] block (from [[hooks]] until the next [table] header or EOF).
+    out = re.sub(r"(?ms)^\[\[hooks\]\].*?(?=^\[|\Z)", "", raw)
+    # Force effort / default_effort to the requested benchmark level.
+    out = re.sub(r'(?m)^(\s*(?:default_)?effort\s*=\s*)"[^"]*"', rf'\1"{effort}"', out)
+    if "[thinking]" not in out:
+        out = out.rstrip() + f'\n\n[thinking]\nenabled = true\neffort = "{effort}"\n'
+    return out
+
+
 def _build_deepseek_config(model_name: str, api_key: str, base_url: str) -> tuple[str, str]:
     raw_model = model_name.split("/", 1)[1] if model_name.startswith("deepseek/") else model_name
     alias = f"deepseek/{raw_model}"
@@ -195,9 +231,13 @@ class KimiAgent(BaseAgent):
                 (kimi_home / "config.toml").write_text(cfg_toml, encoding="utf-8")
             else:
                 src_home = Path.home() / ".kimi-code"
+                effort = os.environ.get("A2M_KIMI_EFFORT", "low").strip() or "low"
                 for item in ("config.toml", "credentials", "oauth", "device_id", "region"):
                     src = src_home / item
-                    if src.is_dir():
+                    if item == "config.toml" and src.is_file():
+                        cleaned = _sanitize_native_config(src.read_text(encoding="utf-8"), effort=effort)
+                        (kimi_home / item).write_text(cleaned, encoding="utf-8")
+                    elif src.is_dir():
                         shutil.copytree(src, kimi_home / item)
                     elif src.is_file():
                         shutil.copy2(src, kimi_home / item)
@@ -290,9 +330,22 @@ class KimiAgent(BaseAgent):
                 timeout=timeout,
                 check=False,
             )
-            if proc.returncode != 0 and not proc.stdout.strip():
-                raise RuntimeError(f"kimi exited {proc.returncode}: {proc.stderr[-400:]}")
             calls, texts, usage = _extract_kimi_trace(proc.stdout)
+            if proc.returncode != 0 and not calls and not texts:
+                status_code, wire_msg = _extract_kimi_wire_error(kimi_home)
+                detail = wire_msg or proc.stderr[-400:] or proc.stdout[-400:]
+                low = detail.lower()
+                fatal = (
+                    status_code in {401, 403, 429}
+                    or "quotaexhausted" in low
+                    or "usage limit" in low
+                    or "re-login required" in low
+                    or "provider.auth_error" in low
+                )
+                if fatal:
+                    prefix = f"HTTP {status_code} " if status_code else ""
+                    raise PreconditionError(f"kimi provider abort ({prefix}{detail})")
+                raise RuntimeError(f"kimi exited {proc.returncode}: {detail}")
             raw_places: list[dict[str, Any]] = []
             if ctx.a2m_raw_path and ctx.a2m_raw_path.exists():
                 try:

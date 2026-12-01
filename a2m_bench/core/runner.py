@@ -531,6 +531,9 @@ def run_task(
         ep_error: str | None = None
         try:
             trace = agent.run(ctx, model=model, max_turns=max_turns, timeout=timeout)
+        except PreconditionError:
+            flatten_and_reconcile(venue, reconcile_gw, cleanup_syms, force_reconcile=True)
+            raise
         except Exception as exc:  # noqa: BLE001
             ep_error = f"{type(exc).__name__}: {exc}"
             trace = None
