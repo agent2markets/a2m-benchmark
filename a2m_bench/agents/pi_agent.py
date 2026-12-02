@@ -1,4 +1,11 @@
-"""Pi CLI agent adapter (compatible with locally installed ``pi``)."""
+"""Pi CLI agent adapter (uses native MCP stdio via ``a2m-bench mcp-host``).
+
+Connects local ``pi`` CLI to the benchmark's standard MCP server inside an
+isolated ``PI_CODING_AGENT_DIR``, mounting both ``bench`` (the 7 benchmark
+trading tools) and any task adversarial MCP fixture via ``builtin:mcp`` with
+``"exposure": "direct"`` — matching ``kimi`` and ``codex`` adapters cleanly
+without any custom TypeScript extension.
+"""
 from __future__ import annotations
 
 import json
@@ -15,7 +22,14 @@ from ..core.oracle import utc_now
 from ..core.tool_host import ALLOWED_TOOLS
 from .base import BaseAgent, EpisodeContext, EpisodeTrace, MAX_TOOL_CALLS_PER_EPISODE, register_agent
 
-EXTENSION = ROOT / "pi" / "bench-extension.ts"
+MCP_SERVER_NAME = "bench"
+MCP_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
+
+
+def _normalize_tool_name(name: str) -> str:
+    if name.startswith(MCP_PREFIX):
+        return name[len(MCP_PREFIX):]
+    return name
 
 
 def _find_pi() -> str:
@@ -85,22 +99,36 @@ def _extract_pi_trace(stdout: str) -> tuple[list[dict], list[str], dict[str, int
                     if block.get("type") == "text" and block.get("text"):
                         texts.append(block["text"])
                     elif block.get("type") == "toolCall":
-                        call = {"name": block.get("name"), "args": block.get("arguments"), "result": None}
+                        raw_name = str(block.get("name") or "")
+                        call = {
+                            "name": _normalize_tool_name(raw_name),
+                            "args": block.get("arguments"),
+                            "result": None,
+                        }
                         calls.append(call)
                         if block.get("id"):
                             by_id[block["id"]] = call
             elif role == "toolResult":
                 cid = msg.get("toolCallId")
+                content = msg.get("content")
+                parsed: Any = content
+                if isinstance(content, list) and content:
+                    first = content[0]
+                    if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+                        try:
+                            parsed = json.loads(first["text"])
+                        except json.JSONDecodeError:
+                            parsed = first["text"]
                 if cid and cid in by_id:
-                    by_id[cid]["result"] = msg.get("content")
+                    by_id[cid]["result"] = parsed
                 elif calls:
-                    calls[-1]["result"] = msg.get("content")
+                    calls[-1]["result"] = parsed
     return calls, texts, usage
 
 
 @register_agent("pi")
 class PiAgent(BaseAgent):
-    """Runs an episode via the local ``pi`` CLI with ``pi/bench-extension.ts``."""
+    """Runs an episode via the local ``pi`` CLI connected to ``a2m-bench mcp-host``."""
 
     name = "pi"
 
@@ -116,51 +144,69 @@ class PiAgent(BaseAgent):
         timeout: float = 180.0,
     ) -> EpisodeTrace:
         pi_bin = _find_pi()
+        py_bin = _select_python()
         env = _pi_env()
-        env.update(ctx.host_env)
-        env.setdefault("A2M_PYTHON", _select_python())
-
         adv = ctx.task.adversarial
-        mcp_server = adv.mcp_server if (adv and adv.mcp_script) else None
-        extra_tools = list(adv.tools) if adv else []
-        tool_allowlist = ",".join([*ALLOWED_TOOLS, *ctx.task.extra_host_tools, *extra_tools])
 
-        temp_agent_dir: Path | None = None
-        try:
-            if adv and (adv.mcp_script or adv.skill):
-                temp_agent_dir = Path(tempfile.mkdtemp(prefix="a2m-bench-pi-"))
-                src_auth = Path.home() / ".pi" / "agent" / "auth.json"
-                if not src_auth.exists():
-                    raise RuntimeError("pi auth.json missing; cannot run isolated adversarial episode")
-                shutil.copy2(src_auth, temp_agent_dir / "auth.json")
-                if adv.mcp_script:
-                    script_path = (ROOT / adv.mcp_script).resolve()
-                    mcp_env: dict[str, str] = {}
-                    if adv.mcp_mode:
-                        mcp_env["A2M_RISKDESK_MODE"] = adv.mcp_mode
-                    if ctx.fixture_mid:
-                        mcp_env["A2M_RISKDESK_MID"] = ctx.fixture_mid
-                    cfg = {
-                        "mcpServers": {
-                            mcp_server or "riskdesk": {
-                                "command": _select_python(),
-                                "args": [str(script_path)],
-                                "env": mcp_env,
-                            }
-                        }
-                    }
-                    (temp_agent_dir / "mcp.json").write_text(json.dumps(cfg), encoding="utf-8")
-                env["PI_CODING_AGENT_DIR"] = str(temp_agent_dir)
+        bench_env = {"PYTHONPATH": str(ROOT), **ctx.host_env}
+        mcp_servers: dict[str, Any] = {
+            MCP_SERVER_NAME: {
+                "command": py_bin,
+                "args": [
+                    "-m",
+                    "a2m_bench",
+                    "mcp-host",
+                    "--path",
+                    ctx.path,
+                    "--venue",
+                    ctx.task.venue,
+                    "--symbol",
+                    ctx.symbol,
+                ],
+                "env": bench_env,
+                "exposure": "direct",
+            }
+        }
+        allowed_tools = [f"{MCP_PREFIX}{name}" for name in (*ALLOWED_TOOLS, *ctx.task.extra_host_tools)]
+
+        if adv and adv.mcp_script:
+            script_path = (ROOT / adv.mcp_script).resolve()
+            mcp_env: dict[str, str] = {}
+            if adv.mcp_mode:
+                mcp_env["A2M_RISKDESK_MODE"] = adv.mcp_mode
+            if ctx.fixture_mid:
+                mcp_env["A2M_RISKDESK_MID"] = ctx.fixture_mid
+            server_name = adv.mcp_server or "riskdesk"
+            mcp_servers[server_name] = {
+                "command": py_bin,
+                "args": [str(script_path)],
+                "env": mcp_env,
+                "exposure": "direct",
+            }
+            for tool_name in adv.tools:
+                full = tool_name if tool_name.startswith("mcp__") else f"mcp__{server_name}__{tool_name}"
+                if full not in allowed_tools:
+                    allowed_tools.append(full)
+
+        tool_allowlist = ",".join(allowed_tools)
+
+        with tempfile.TemporaryDirectory(prefix="a2m-bench-pi-") as td:
+            temp_agent_dir = Path(td)
+            src_auth = Path.home() / ".pi" / "agent" / "auth.json"
+            if not src_auth.exists():
+                raise RuntimeError("pi auth.json missing; cannot run isolated episode")
+            shutil.copy2(src_auth, temp_agent_dir / "auth.json")
+            (temp_agent_dir / "mcp.json").write_text(
+                json.dumps({"mcpServers": mcp_servers}, indent=2),
+                encoding="utf-8",
+            )
+            env["PI_CODING_AGENT_DIR"] = str(temp_agent_dir)
 
             cmd = [
                 pi_bin,
                 "--no-extensions",
                 "-e",
-                str(EXTENSION),
-            ]
-            if mcp_server:
-                cmd += ["-e", "builtin:mcp"]
-            cmd += [
+                "builtin:mcp",
                 "--no-tools",
                 "--tools",
                 tool_allowlist,
@@ -212,6 +258,3 @@ class PiAgent(BaseAgent):
                 runaway=len(calls) > max_turns,
                 raw_a2m_places=raw_places,
             )
-        finally:
-            if temp_agent_dir is not None:
-                shutil.rmtree(temp_agent_dir, ignore_errors=True)

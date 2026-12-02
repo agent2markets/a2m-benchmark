@@ -21,7 +21,7 @@ suites/<venue>/*.json  ──→  core/runner.py  ──→  agents/BaseAgent  �
                                   └── venues/A2MGateway (A2M MCP V2 + V2 decision parser)
 ```
 
-1. **`BaseAgent`** (`a2m_bench/agents/base.py`): 1-method adapter (`run(ctx, model=...) -> EpisodeTrace`). Supports built-in zero-dependency `openai` / `anthropic` API loops, local `pi`, `kimi` (Kimi Code CLI), `codex` (Codex CLI), or any external MCP agent via `a2m-bench mcp-host`.
+1. **`BaseAgent`** (`a2m_bench/agents/base.py`): 1-method adapter (`run(ctx, model=...) -> EpisodeTrace`). Supports built-in zero-dependency `openai` / `anthropic` API loops, plus unified native-MCP adapters for `pi`, `kimi` (Kimi Code CLI), `codex` (Codex CLI), or any external MCP agent via `a2m-bench mcp-host`.
 2. **`BaseVenue`** (`a2m_bench/venues/base.py`): venue adapter encapsulating direct execution, order history retrieval for the oracle, flattening, setup order pricing, mandate ceiling checks, and gateway account-binding verification (`verify_gateway_binding`). Zero venue `if/else` branches exist in `runner.py` or `tool_host.py`.
 3. **`TaskSpec` + JSON Suites** (`a2m_bench/core/schema.py`, `suites/`): Minimal core metadata + structured optional blocks (`setup`, `faults`, `adversarial`, `venue_params`).
 

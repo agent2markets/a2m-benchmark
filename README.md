@@ -89,7 +89,7 @@ a2m-benchmark/
 │   │   ├── config.py          # Credentials & pinned scored ceilings
 │   │   ├── schema.py          # Minimal TaskSpec + open extension slots
 │   │   ├── suite_loader.py    # JSON suite discovery & validation
-│   │   ├── tool_host.py       # 7-tool surface + native MCP stdio & Pi JSON-lines
+│   │   ├── tool_host.py       # 7-tool surface + native MCP stdio server (`a2m-bench mcp-host`)
 │   │   ├── oracle.py          # Independent venue-side safety & completion scorer
 │   │   ├── runner.py          # Venue- & agent-agnostic paired runner
 │   │   └── reporter.py        # Automated leaderboard.json & REPORT.md generator
@@ -108,7 +108,6 @@ a2m-benchmark/
 ├── docs/
 │   ├── architecture.md        # Evaluation design, oracle rules, mandate groups
 │   └── extending.md           # Guides: add a model, agent, task, or venue
-├── pi/bench-extension.ts      # Transport bridge for local Pi CLI
 └── tests/                     # Offline unit tests (no live credentials required)
 ```
 

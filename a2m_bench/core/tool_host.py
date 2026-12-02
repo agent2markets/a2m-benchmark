@@ -430,15 +430,18 @@ def handle_mcp_request(host: ToolHost, msg: dict[str, Any]) -> dict[str, Any] | 
     if method == "notifications/initialized" or msg_id is None:
         return None
     if method == "initialize":
+        proto = (msg.get("params") or {}).get("protocolVersion") or "2024-11-05"
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": proto,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "a2m-benchmark-host", "version": "1.0.0"},
             },
         }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOL_DEFINITIONS}}
     if method == "tools/call":
@@ -486,7 +489,7 @@ def serve_mcp(path: str, symbol: str) -> int:
 
 
 def serve_jsonlines(path: str, symbol: str) -> int:
-    """Serve the JSON-lines protocol used by ``pi/bench-extension.ts``."""
+    """Serve the simple JSON-lines tool protocol (optional lightweight transport)."""
     host = host_from_env(path, symbol)
     for line in sys.stdin:
         line = line.strip()
