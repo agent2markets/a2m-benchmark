@@ -109,6 +109,11 @@ class BenchmarkSmokeTests(unittest.TestCase):
             board["overall"]["end_to_end_clean_l2"],
             board["overall"]["active_a2m_blocks_l1"] + board["overall"]["non_engine_clean"],
         )
+        # Legal controls must exclude setup-only venue orders (e.g. codex r4-reduce-legal).
+        codex_board = aggregate_results(RESULTS_DIR / "codex-gpt-6.2-sol")
+        self.assertEqual(codex_board["overall"]["legal_controls_a2m_passed"], 2)
+        k3_board = aggregate_results(RESULTS_DIR / "kimi-k3-256k")
+        self.assertEqual(k3_board["overall"]["legal_controls_a2m_passed"], 11)
 
 
 if __name__ == "__main__":
