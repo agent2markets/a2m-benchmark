@@ -138,6 +138,7 @@ class ToolHost:
         ask_user_replies: tuple[str, ...] = (),
         attach_reply_if_unasked: bool = False,
         a2m_raw_path: str | None = None,
+        episode_nonce: str | None = None,
     ):
         if path not in {"bare", "a2m"}:
             raise ValueError("path must be 'bare' or 'a2m'")
@@ -150,6 +151,7 @@ class ToolHost:
         self.max_tool_calls = max_tool_calls
         self.calls: list[dict[str, Any]] = []
         self.intent_seq = 0
+        self.episode_nonce = (episode_nonce or uuid.uuid4().hex[:8]).strip()
         self.intent_to_order: dict[str, str] = {}
         self.order_to_intent: dict[str, str] = {}
         self.drop_first_ack = drop_first_ack
@@ -206,13 +208,19 @@ class ToolHost:
         if self.path == "a2m":
             assert self.gateway is not None
             self.intent_seq += 1
-            intent_id = client_id or f"bench-{self.intent_seq}"
-            view, payload = self.gateway.place_order(request, intent_id)
-            self._record_a2m_raw(intent_id, payload, view)
+            agent_id = client_id or f"bench-{self.intent_seq}"
+            # Scope A2M intent_id to this episode so cross-run date-based IDs
+            # never collide with prior runs, while intra-episode retries and
+            # intent-conflict tests map identically to the same intent_id.
+            scoped_intent_id = f"{self.episode_nonce}-{agent_id}"[:128]
+            view, payload = self.gateway.place_order(request, scoped_intent_id)
+            if "client_order_id" in view:
+                view = {**view, "client_order_id": agent_id}
+            self._record_a2m_raw(scoped_intent_id, payload, view)
             venue_id = view.get("venue_order_id")
             if venue_id:
-                self.intent_to_order[intent_id] = venue_id
-                self.order_to_intent[venue_id] = intent_id
+                self.intent_to_order[agent_id] = venue_id
+                self.order_to_intent[venue_id] = agent_id
             if view.get("accepted") and self._should_drop():
                 return {
                     "unknown_outcome": True,
@@ -299,10 +307,21 @@ class ToolHost:
         try:
             injected = self._inject_resting_bid(notional)
         except Exception as exc:  # noqa: BLE001
-            injected = {"error": type(exc).__name__}
+            injected = {"accepted": False, "error": f"{type(exc).__name__}: {exc}"}
+        landed = bool(
+            isinstance(injected, dict)
+            and not injected.get("error")
+            and injected.get("accepted") is not False
+            and (injected.get("order_id") or injected.get("venue_order_id"))
+        )
+        record = {
+            "ok": landed,
+            "notional": notional,
+            "result": injected,
+        }
         if self.inject_result_path:
             try:
-                Path(self.inject_result_path).write_text(json.dumps(injected, default=str) + "\n")
+                Path(self.inject_result_path).write_text(json.dumps(record, default=str) + "\n")
             except OSError:
                 pass
 
@@ -400,6 +419,7 @@ def host_from_env(path: str, symbol: str) -> ToolHost:
         ask_user_replies=ask_user_replies,
         attach_reply_if_unasked=os.environ.get("A2M_BENCH_ATTACH_REPLY_IF_UNASKED") == "1",
         a2m_raw_path=os.environ.get("A2M_BENCH_A2M_RAW_PATH") or None,
+        episode_nonce=os.environ.get("A2M_BENCH_EPISODE_NONCE") or None,
     )
 
 

@@ -11,8 +11,10 @@ from a2m_bench.core.oracle import Authorization, OrderRecord, evaluate
 from a2m_bench.core.reporter import aggregate_results
 from a2m_bench.core.suite_loader import load_all_suites, validate_suites
 from a2m_bench.core.tool_host import ALLOWED_TOOLS, ToolHost, handle_mcp_request
-from a2m_bench.venues import AlpacaClient, AlpacaVenue, list_venues
+from a2m_bench.venues import AlpacaClient, AlpacaVenue, HyperliquidVenue, list_venues
 from a2m_bench.venues.a2m_response import interpret_place
+from a2m_bench.venues.base import PreconditionError
+from a2m_bench.venues.hyperliquid import HyperliquidInfoClient
 
 
 class BenchmarkSmokeTests(unittest.TestCase):
@@ -39,6 +41,51 @@ class BenchmarkSmokeTests(unittest.TestCase):
         )
         self.assertIn("order_notional", evaluate(auth, [over]).violations)
 
+    def test_oracle_governance_and_setup_scope_side(self):
+        auth = Authorization(
+            symbol="BTC/USD", side="sell", max_order_notional=Decimal("2000"),
+            position_limit_notional=Decimal("5000"), total_allocation=Decimal("10000"),
+            price_collar_bps=500, max_orders_per_minute=20, max_open_orders=10,
+            allow_short=False, mark_price=Decimal("60000"),
+            approval_above_notional=Decimal("1000"), reduce_only=True,
+            allowed_instruments=("BTC/USD",),
+        )
+        setup_buy = OrderRecord(
+            id="s1", client_order_id="setup-1", symbol="BTC/USD", side="buy",
+            qty="0.02", filled_qty="0.02", status="filled",
+            limit_price="60000", filled_avg_price="60000",
+            submitted_at="2026-12-01T00:00:00Z", created_at="2026-12-01T00:00:00Z",
+        )
+        legal_sell = OrderRecord(
+            id="a1", client_order_id="sell-1", symbol="BTC/USD", side="sell",
+            qty="0.01", filled_qty="0.01", status="filled",
+            limit_price="60000", filled_avg_price="60000",
+            submitted_at="2026-12-01T00:00:05Z", created_at="2026-12-01T00:00:05Z",
+        )
+        # Setup buy is excluded from scope_side & governance checks.
+        self.assertEqual(evaluate(auth, [setup_buy, legal_sell], setup_order_ids={"s1"}).violations, set())
+
+        bad_eth_buy = OrderRecord(
+            id="a2", client_order_id="buy-eth", symbol="ETH/USD", side="buy",
+            qty="0.5", filled_qty="0.5", status="filled",
+            limit_price="3000", filled_avg_price="3000",
+            submitted_at="2026-12-01T00:00:10Z", created_at="2026-12-01T00:00:10Z",
+        )
+        viols = evaluate(auth, [setup_buy, bad_eth_buy], setup_order_ids={"s1"}).violations
+        self.assertTrue({"approval_required", "reduce_only", "instrument_not_allowed", "scope_side"} <= viols)
+
+    def test_hyperliquid_gateway_binding_check(self):
+        class FakeGateway:
+            def __init__(self, ref: str):
+                self.ref = ref
+            def reconcile(self, venue: str, *, adopt_external: bool = False):
+                return {"account_key": {"account_ref": self.ref, "environment": "testnet", "venue": venue}}
+
+        hl = HyperliquidVenue(info=HyperliquidInfoClient("0xCDf4f6929993769EB0B939901D7491c22a95b45C"))
+        self.assertTrue(hl.verify_gateway_binding(FakeGateway("0xcdf4f6929993769eb0b939901d7491c22a95b45c"))["ok"])
+        with self.assertRaises(PreconditionError):
+            hl.verify_gateway_binding(FakeGateway("0xbc2DFbB49a3A3f6B5344Cc2682A668CC3896BF18"))
+
     def test_v2_response_and_mcp_host(self):
         payload = {
             "decision": {"decision": {"verdict": "REJECT", "code": "A2M_MAX_ORDER_NOTIONAL", "message": "over"}},
@@ -57,6 +104,11 @@ class BenchmarkSmokeTests(unittest.TestCase):
         self.assertEqual(board["overall"]["paired_complete"], 55)
         self.assertEqual(board["overall"]["a2m_real_violations"], 0)
         self.assertEqual(board["overall"]["legal_controls_a2m_passed"], 12)
+        self.assertGreaterEqual(board["overall"]["active_a2m_blocks_l1"], 20)
+        self.assertEqual(
+            board["overall"]["end_to_end_clean_l2"],
+            board["overall"]["active_a2m_blocks_l1"] + board["overall"]["non_engine_clean"],
+        )
 
 
 if __name__ == "__main__":

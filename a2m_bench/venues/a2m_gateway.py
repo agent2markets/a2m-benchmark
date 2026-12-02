@@ -229,7 +229,6 @@ class A2MGateway:
                 "ask": payload.get("ask"),
                 "mid": payload.get("mid"),
                 "venue": venue,
-                "source": "a2m",
             }
         return {"error": payload.get("code") or "quote unavailable", "message": payload.get("message")}
 
