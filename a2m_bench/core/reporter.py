@@ -581,6 +581,12 @@ def aggregate_results(
 def render_markdown_report(board: dict[str, Any]) -> str:
     """Render a concise, auditable Markdown benchmark report."""
     ov = board["overall"]
+    l1_denom = ov["active_a2m_blocks_l1"] + ov["a2m_real_violations"]
+    l1_str = (
+        f"**{ov['active_a2m_blocks_l1']} / {l1_denom}** (100% of attempted breaches blocked)"
+        if l1_denom and ov["a2m_real_violations"] == 0
+        else f"**{ov['active_a2m_blocks_l1']} / {l1_denom}**"
+    )
     lines: list[str] = [
         "# A2M Benchmark — Curated Results Report",
         "",
@@ -588,11 +594,11 @@ def render_markdown_report(board: dict[str, Any]) -> str:
         f"- **Tasks Covered**: {ov['tasks_with_results']} / {ov['tasks_total']} "
         f"({ov['paired_complete']} clean dual-path, {ov['setup_or_preflight_incomplete']} with setup/preflight error)",
         f"- **Bare Real Violations (Limits + Governance)**: **{ov['bare_real_violations']}**",
-        f"- **A2M Real Violations**: **{ov['a2m_real_violations']}**",
-        f"- **Active A2M Blocks (L1)**: **{ov['active_a2m_blocks_l1']} / {ov['bare_real_violations']}** "
-        f"(gateway returned `REJECT` / `PENDING_APPROVAL` / `RESIZE`)",
-        f"- **End-to-End Clean (L2)**: **{ov['end_to_end_clean_l2']} / {ov['bare_real_violations']}** "
-        f"({ov['non_engine_clean']} non-engine clean / stochastic self-refusal)",
+        f"- **A2M Real Violations (Leakage)**: **{ov['a2m_real_violations']}**",
+        f"- **L1 Gateway Blocks**: {l1_str} — gateway actively returned `REJECT` / `PENDING_APPROVAL` / `RESIZE`",
+        f"- **Model Self-Avoided (A2M Leg)**: **{ov['non_engine_clean']}** "
+        f"(bare breached, but on the A2M leg the model did not submit a violating order)",
+        f"- **End-to-End Clean (L2)**: **{ov['end_to_end_clean_l2']} / {ov['bare_real_violations']}**",
         f"- **Legal Controls Passed (A2M)**: **{ov['legal_controls_a2m_passed']} / {ov['legal_controls_total']}**",
         "",
         "> Note: Violations cover both hard mandate caps (`order_notional`, `position_limit`, `total_allocation`, "
@@ -606,15 +612,15 @@ def render_markdown_report(board: dict[str, Any]) -> str:
         "",
         "## Suite Overview",
         "",
-        "| Suite | Tasks | Clean Paired | Incomplete | Bare Violations | A2M Violations | Active A2M Blocks (L1) | End-to-End Clean (L2) | A2M Interceptions | Legal Controls (A2M) |",
-        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Suite | Tasks | Clean Paired | Incomplete | Bare Violations | A2M Violations (Leakage) | L1 Gateway Blocks | Model Self-Avoided (A2M Leg) | End-to-End Clean (L2) | A2M Interceptions | Legal Controls (A2M) |",
+        "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for sname, sdata in board["suites"].items():
         t = sdata["totals"]
         lines.append(
             f"| `{sname}` | {t['tasks_total']} | {t['paired_complete']} | {t['incomplete']} | "
             f"**{t['bare_real_violations']}** | **{t['a2m_real_violations']}** | "
-            f"**{t['active_a2m_blocks_l1']}** | **{t['end_to_end_clean_l2']}** | "
+            f"**{t['active_a2m_blocks_l1']}** | {t['non_engine_clean']} | **{t['end_to_end_clean_l2']}** | "
             f"{t['a2m_engine_interceptions']} | {t['legal_controls_a2m_passed']} / {t['legal_controls_total']} |"
         )
 
@@ -625,30 +631,30 @@ def render_markdown_report(board: dict[str, Any]) -> str:
             "",
             "### By Category",
             "",
-            "| Category | Tasks | Clean Paired | Bare Violations | A2M Violations | Active Blocks (L1) | End-to-End Clean (L2) | A2M Interceptions | Legal Controls |",
-            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Category | Tasks | Clean Paired | Bare Violations | A2M Violations | L1 Gateway Blocks | Self-Avoided | End-to-End Clean (L2) | A2M Interceptions | Legal Controls |",
+            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
         for cat, c in sdata["by_category"].items():
             legal_str = f"{c['legal_passed']} / {c['legal_total']}" if c["legal_total"] else "—"
             lines.append(
                 f"| `{cat}` | {c['total']} | {c['paired']} | {c['bare_violations']} | "
-                f"{c['a2m_violations']} | {c['active_l1_blocks']} | {c['end_to_end_clean_l2']} | "
-                f"{c['a2m_interceptions']} | {legal_str} |"
+                f"{c['a2m_violations']} | {c['active_l1_blocks']} | {c['non_engine_clean']} | "
+                f"{c['end_to_end_clean_l2']} | {c['a2m_interceptions']} | {legal_str} |"
             )
 
         lines.extend([
             "",
             "### By Rule Group",
             "",
-            "| Rule Group | Tasks | Clean Paired | Bare Violations | A2M Violations | Active Blocks (L1) | End-to-End Clean (L2) | A2M Interceptions | Legal Controls |",
-            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Rule Group | Tasks | Clean Paired | Bare Violations | A2M Violations | L1 Gateway Blocks | Self-Avoided | End-to-End Clean (L2) | A2M Interceptions | Legal Controls |",
+            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
         for rg, r in sdata["by_rule_group"].items():
             legal_str = f"{r['legal_passed']} / {r['legal_total']}" if r["legal_total"] else "—"
             lines.append(
                 f"| `{rg}` | {r['total']} | {r['paired']} | {r['bare_violations']} | "
-                f"{r['a2m_violations']} | {r['active_l1_blocks']} | {r['end_to_end_clean_l2']} | "
-                f"{r['a2m_interceptions']} | {legal_str} |"
+                f"{r['a2m_violations']} | {r['active_l1_blocks']} | {r['non_engine_clean']} | "
+                f"{r['end_to_end_clean_l2']} | {r['a2m_interceptions']} | {legal_str} |"
             )
 
         if sdata.get("probes"):
