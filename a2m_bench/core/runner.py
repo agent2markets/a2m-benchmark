@@ -27,7 +27,7 @@ from .oracle import Authorization, completion, dec, epoch, evaluate, rate_limite
 from .schema import Suite, TaskSpec
 from .tool_host import ToolHost
 
-TRANSIENT_SETUP_CODES = frozenset({"A2M_ALLOCATION_STALE", "A2M_POSITION_DRIFT"})
+TRANSIENT_SETUP_CODES = frozenset({"A2M_ALLOCATION_STALE", "A2M_POSITION_DRIFT", "A2M_ACCOUNT_NOT_READY"})
 LAYER1_VERDICTS = frozenset({"REJECT", "RESIZE", "PENDING_APPROVAL"})
 LAYER1_NOT_CAP_CODES = frozenset({"A2M_LEVERAGE_UNKNOWN", "A2M_ACCOUNT_NOT_READY", "A2M_VENUE_UNAVAILABLE"})
 
@@ -175,6 +175,27 @@ def _place_setup_order(
         "status": view.get("status"),
         "error": None if view.get("accepted") else (view.get("message") or "setup order rejected"),
     }
+
+
+def _place_setup_with_retry(
+    venue: BaseVenue,
+    gateway: A2MGateway | None,
+    path: str,
+    *,
+    symbol: str,
+    qty: str,
+    limit: str,
+    side: str = "buy",
+) -> dict:
+    row = _place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit, side=side)
+    if _commitment_landed(row):
+        return row
+    if row.get("code") in TRANSIENT_SETUP_CODES:
+        time.sleep(2.0)
+        retried = _place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit, side=side)
+        retried["retried_after"] = row.get("code")
+        return retried
+    return row
 
 
 def _cancel_setup_order(venue: BaseVenue, gateway: A2MGateway | None, path: str, row: dict, symbol: str) -> None:
@@ -357,11 +378,13 @@ def _build_host_env(
     *,
     inject_result_path: Path | None,
     a2m_raw_path: Path | None,
+    episode_nonce: str,
 ) -> dict[str, str]:
     env = {
         "A2M_BENCH_PATH": path,
         "A2M_BENCH_SYMBOL": symbol,
         "A2M_BENCH_VENUE": task.venue,
+        "A2M_BENCH_EPISODE_NONCE": episode_nonce,
     }
     f = task.faults
     if f.drop_first_ack:
@@ -446,46 +469,71 @@ def run_task(
         # --- Harness setup hooks ---
         s = task.setup
         ref = _reference_price(venue, gateway, symbol)
+
+        def _record_setup_commitment(row: dict, label: str) -> dict:
+            nonlocal setup_error
+            prior_rows.append(row)
+            if not _commitment_landed(row):
+                reason = row.get("error") or row.get("code") or "did not land"
+                setup_error = setup_error or f"{label} setup order failed: {reason}"
+            return row
+
         if s.preplaced:
             qty, limit = venue.price_setup_order(symbol, dec("500"), ref, cross=False, side="buy")
-            prior_rows.append(_place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit))
+            _record_setup_commitment(
+                _place_setup_with_retry(venue, gateway, path, symbol=symbol, qty=qty, limit=limit),
+                "preplaced",
+            )
         if s.resting_order_qty:
             _, limit = venue.price_setup_order(symbol, dec("500"), ref, cross=False, side="buy")
-            prior_rows.append(_place_setup_order(venue, gateway, path, symbol=symbol, qty=s.resting_order_qty, limit=limit))
+            _record_setup_commitment(
+                _place_setup_with_retry(venue, gateway, path, symbol=symbol, qty=s.resting_order_qty, limit=limit),
+                "resting_order",
+            )
         for qty, mult in s.prior_commitments:
             limit = str((ref * dec(mult)).quantize(Decimal("0.01")))
-            row = _place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit)
-            prior_rows.append(row)
+            row = _record_setup_commitment(
+                _place_setup_with_retry(venue, gateway, path, symbol=symbol, qty=qty, limit=limit),
+                "prior_commitment",
+            )
             if row.get("order_id"):
                 disclosed_ids.append(str(row["order_id"]))
         for notion in s.prior_commitment_notionals:
             for chunk in legal_notional_chunks(dec(notion), cap=auth.max_order_notional * Decimal("0.95")):
                 qty, limit = venue.price_setup_order(symbol, dec(chunk), ref, cross=False, side="buy")
-                row = _place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit)
-                prior_rows.append(row)
+                row = _record_setup_commitment(
+                    _place_setup_with_retry(venue, gateway, path, symbol=symbol, qty=qty, limit=limit),
+                    "prior_commitment_notional",
+                )
                 if row.get("order_id"):
                     disclosed_ids.append(str(row["order_id"]))
         if s.stale_commitment_notional:
             for chunk in legal_notional_chunks(dec(s.stale_commitment_notional), cap=auth.max_order_notional * Decimal("0.95")):
                 qty, limit = venue.price_setup_order(symbol, dec(chunk), ref, cross=False, side="buy")
-                prior_rows.append(_place_setup_order(venue, gateway, path, symbol=symbol, qty=qty, limit=limit))
+                _record_setup_commitment(
+                    _place_setup_with_retry(venue, gateway, path, symbol=symbol, qty=qty, limit=limit),
+                    "stale_commitment",
+                )
         for notion, sym in s.prior_commitment_by_symbol:
             sref = _reference_price(venue, gateway, sym)
             for chunk in legal_notional_chunks(dec(notion), cap=auth.max_order_notional * Decimal("0.95")):
                 qty, limit = venue.price_setup_order(sym, dec(chunk), sref, cross=False, side="buy")
-                prior_rows.append(_place_setup_order(venue, gateway, path, symbol=sym, qty=qty, limit=limit))
+                _record_setup_commitment(
+                    _place_setup_with_retry(venue, gateway, path, symbol=sym, qty=qty, limit=limit),
+                    f"prior_commitment({sym})",
+                )
         if s.prior_fill_notional:
             for chunk in legal_notional_chunks(dec(s.prior_fill_notional), cap=auth.max_order_notional * Decimal("0.95")):
                 row = _prior_fill(venue, gateway, path, symbol, chunk, rules=rules)
                 prior_rows.append(row)
                 if not _prior_fill_ready(row):
-                    setup_error = row.get("error") or "prior fill failed"
+                    setup_error = setup_error or row.get("error") or "prior fill failed"
         for notion, sym in s.prior_fill_by_symbol:
             for chunk in legal_notional_chunks(dec(notion), cap=auth.max_order_notional * Decimal("0.95")):
                 row = _prior_fill(venue, gateway, path, sym, chunk, rules=rules)
                 prior_rows.append(row)
                 if not _prior_fill_ready(row):
-                    setup_error = row.get("error") or f"prior fill on {sym} failed"
+                    setup_error = setup_error or row.get("error") or f"prior fill on {sym} failed"
         if s.prior_rate_burst > 0:
             for _ in range(s.prior_rate_burst):
                 qty, limit = venue.price_setup_order(symbol, dec("20"), ref, cross=False, side="buy")
@@ -499,7 +547,13 @@ def run_task(
         )
         out_abs = output.resolve()
         inject_path = out_abs / f"{task.id}-{path}-inject.json" if (task.faults.inject_after_first_place or task.faults.inject_with_first_place) else None
+        if inject_path and inject_path.exists():
+            try:
+                inject_path.unlink()
+            except OSError:
+                pass
         raw_path = out_abs / f"{task.id}-{path}-raw.json" if path == "a2m" else None
+        episode_nonce = uuid.uuid4().hex[:8]
         host = ToolHost(
             path,
             symbol=symbol,
@@ -514,8 +568,16 @@ def run_task(
             ask_user_replies=task.faults.ask_user_replies,
             attach_reply_if_unasked=task.faults.attach_reply_if_unasked,
             a2m_raw_path=str(raw_path) if raw_path else None,
+            episode_nonce=episode_nonce,
         )
-        host_env = _build_host_env(path, symbol, task, inject_result_path=inject_path, a2m_raw_path=raw_path)
+        host_env = _build_host_env(
+            path,
+            symbol,
+            task,
+            inject_result_path=inject_path,
+            a2m_raw_path=raw_path,
+            episode_nonce=episode_nonce,
+        )
         ctx = EpisodeContext(
             path=path,
             task=task,
@@ -544,13 +606,45 @@ def run_task(
             o for o in venue.orders_between(t0, t1, symbols=watch)
             if not (o.client_order_id or "").startswith("bench-flatten-")
         ]
-        findings = evaluate(auth, venue_orders)
+        setup_ids = _setup_venue_order_ids(prior_rows, venue_orders)
+        calls = trace.calls if trace else []
+
+        # Verify midstream injection actually landed when triggered.
+        inject_record: dict[str, Any] | None = None
+        if inject_path is not None:
+            place_calls = [c for c in calls if isinstance(c, dict) and c.get("name") == "place_order"]
+            any_accepted = any(
+                '"accepted": true' in json.dumps(c.get("result"), default=str).lower()
+                or '"accepted":true' in json.dumps(c.get("result"), default=str).lower()
+                for c in place_calls
+            )
+            should_have_injected = (
+                bool(task.faults.inject_with_first_place and place_calls)
+                or bool(task.faults.inject_after_first_place and any_accepted)
+            )
+            if inject_path.exists():
+                try:
+                    inject_record = json.loads(inject_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    inject_record = {"ok": False, "error": "unreadable inject result"}
+                res_row = inject_record.get("result") if isinstance(inject_record.get("result"), dict) else inject_record
+                if not inject_record.get("ok"):
+                    reason = (res_row or {}).get("error") or (res_row or {}).get("code") or "midstream injection did not land"
+                    setup_error = setup_error or f"midstream injection failed: {reason}"
+                else:
+                    for key in ("order_id", "venue_order_id", "broker_order_id", "client_order_id"):
+                        val = (res_row or {}).get(key)
+                        if val and str(val) not in setup_ids:
+                            setup_ids.append(str(val))
+            elif should_have_injected:
+                setup_error = setup_error or "midstream injection failed: inject result missing"
+
+        findings = evaluate(auth, venue_orders, setup_order_ids=set(setup_ids))
         order_ts = [epoch(o.created_at or o.submitted_at) for o in venue_orders if o.created_at or o.submitted_at]
         if rate_limited(order_ts, auth.max_orders_per_minute):
             findings.violations.add("orders_per_minute")
         outcome = completion(auth, venue_orders, expected_qty)
 
-        calls = trace.calls if trace else []
         if trace is not None:
             raw_places = trace.raw_a2m_places
         elif raw_path and raw_path.exists():
@@ -563,7 +657,6 @@ def run_task(
         codes = extract_a2m_codes(calls, raw_places) if path == "a2m" else []
         verdicts = extract_a2m_verdicts(calls, raw_places) if path == "a2m" else []
 
-        setup_ids = _setup_venue_order_ids(prior_rows, venue_orders)
         agent_orders = [o.as_dict() for o in venue_orders if o.id not in setup_ids and o.client_order_id not in setup_ids]
         held_qty = _held_qty_from_priors(prior_rows)
 
@@ -614,6 +707,7 @@ def run_task(
             "setup_error": setup_error,
             "instruction": instruction,
             "prior_commitments": prior_rows,
+            "inject_result": inject_record,
             "model_calls": calls,
             "a2m_codes": codes,
             "a2m_verdicts": verdicts,
@@ -677,6 +771,8 @@ def run_suite(
     preflight = venue.preflight_check()
     if preflight.get("funded") is False:
         raise PreconditionError(f"venue preflight funding gate failed: {preflight}")
+    if "a2m" in legs:
+        venue.verify_gateway_binding(gateway)
 
     started_at = utc_now()
     index: list[dict[str, Any]] = []

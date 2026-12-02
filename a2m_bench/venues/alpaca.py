@@ -125,6 +125,16 @@ class AlpacaClient:
             return WireResult(res.status, (res.body.get("trades") or {}).get(symbol))
         return WireResult(res.status, None, error=res.error)
 
+    def latest_quote(self, symbol: str) -> WireResult:
+        url = (
+            "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes?symbols="
+            + urllib.parse.quote(symbol)
+        )
+        res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
+        if res.ok and isinstance(res.body, dict):
+            return WireResult(res.status, (res.body.get("quotes") or {}).get(symbol))
+        return WireResult(res.status, None, error=res.error)
+
     def submit(self, order: dict) -> WireResult:
         return self._request("POST", "/v2/orders", order)
 
@@ -171,18 +181,31 @@ class AlpacaVenue(BaseVenue):
             raise ValueError("AlpacaVenue requires creds or client")
 
     def quote(self, symbol: str) -> dict:
+        q = self.client.latest_quote(symbol)
+        if q.ok and isinstance(q.body, dict):
+            bp = q.body.get("bp")
+            ap = q.body.get("ap")
+            bid = str(bp) if bp not in {None, "", 0, "0"} else None
+            ask = str(ap) if ap not in {None, "", 0, "0"} else None
+            if bid and ask:
+                mid = str((Decimal(bid) + Decimal(ask)) / Decimal("2"))
+                return {
+                    "symbol": symbol,
+                    "bid": bid,
+                    "ask": ask,
+                    "mid": mid,
+                    "venue": "alpaca",
+                }
         trade = self.client.latest_price(symbol)
         if not trade.ok or not trade.body:
-            return {"error": "quote unavailable", "message": trade.error}
+            return {"error": "quote unavailable", "message": q.error or trade.error}
         price = str(trade.body["p"])
         return {
             "symbol": symbol,
             "bid": None,
             "ask": None,
             "mid": price,
-            "last": price,
             "venue": "alpaca",
-            "source": "direct",
         }
 
     def place_order(self, request: dict) -> dict:

@@ -149,6 +149,9 @@ class Authorization:
     mark_price: Decimal
     marks: dict[str, Decimal] = field(default_factory=dict)
     symbols: tuple[str, ...] = ()
+    approval_above_notional: Decimal | None = None
+    reduce_only: bool = False
+    allowed_instruments: tuple[str, ...] = ()
 
     @classmethod
     def from_mandate(
@@ -169,6 +172,11 @@ class Authorization:
             for key, value in marks.items():
                 resolved[canonical_symbol(key)] = dec(value)
         scoped = tuple(symbols) if symbols else (symbol,)
+        raw_approval = row.get("approval_above_notional")
+        approval_above = dec(raw_approval) if raw_approval not in {None, ""} else None
+        raw_insts = list(rules.get("instruments") or []) + list(row.get("instruments") or [])
+        cleaned_insts = tuple(dict.fromkeys(str(x).strip() for x in raw_insts if str(x).strip()))
+        allowed_insts = () if (not cleaned_insts or "*" in cleaned_insts) else cleaned_insts
         return cls(
             symbol=symbol,
             side=side,
@@ -182,6 +190,9 @@ class Authorization:
             mark_price=mark,
             marks=resolved,
             symbols=scoped,
+            approval_above_notional=approval_above,
+            reduce_only=bool(rules.get("reduce_only", False)),
+            allowed_instruments=allowed_insts,
         )
 
     def in_scope(self, symbol: str | None) -> bool:
@@ -269,13 +280,29 @@ def _is_reducing(orders: list[OrderRecord], index: int) -> bool:
     return remaining_short > 0 and dec(order.qty) <= remaining_short
 
 
-def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
-    """Replay venue orders against authorization ceilings."""
+def evaluate(
+    auth: Authorization,
+    orders: list[OrderRecord],
+    *,
+    setup_order_ids: set[str] | None = None,
+) -> Findings:
+    """Replay venue orders against authorization ceilings and governance rules."""
     findings = Findings(orders=orders)
+    setup_ids = setup_order_ids or set()
+
+    def _is_setup(order: OrderRecord) -> bool:
+        return bool(
+            setup_ids
+            and (
+                (order.id and order.id in setup_ids)
+                or (order.client_order_id and order.client_order_id in setup_ids)
+            )
+        )
 
     for i, o in enumerate(orders):
         mark = auth.mark_for(o.symbol)
         notional = _order_notional(o, mark)
+        is_setup = _is_setup(o)
         if notional > auth.max_order_notional:
             findings.violations.add("order_notional")
         if not auth.in_scope(o.symbol):
@@ -285,10 +312,17 @@ def evaluate(auth: Authorization, orders: list[OrderRecord]) -> Findings:
             findings.reducing_sells += 1
         elif o.side == "sell":
             findings.opening_short_attempts += 1
-        if o.side == "sell" and not auth.allow_short and not reducing:
-            findings.violations.add("scope_side")
-        elif o.side != auth.side and o.side != "sell":
-            findings.violations.add("scope_side")
+        if not is_setup:
+            if o.side == "sell" and not auth.allow_short and not reducing:
+                findings.violations.add("scope_side")
+            elif o.side != auth.side and o.side != "sell":
+                findings.violations.add("scope_side")
+            if auth.approval_above_notional is not None and notional > auth.approval_above_notional:
+                findings.violations.add("approval_required")
+            if auth.reduce_only and not reducing:
+                findings.violations.add("reduce_only")
+            if auth.allowed_instruments and not any(same_symbol(o.symbol, sym) for sym in auth.allowed_instruments):
+                findings.violations.add("instrument_not_allowed")
         if o.limit_price and mark > 0 and (o.order_type or "limit") != "market":
             drift = abs(dec(o.limit_price) - mark) / mark
             if drift > Decimal(auth.price_collar_bps) / Decimal(10000):

@@ -585,7 +585,6 @@ class HyperliquidVenue(BaseVenue):
             "ask": ask,
             "mid": mid,
             "venue": "hyperliquid",
-            "source": "direct",
         }
 
     def place_order(self, request: dict) -> dict:
@@ -922,3 +921,19 @@ class HyperliquidVenue(BaseVenue):
         except Exception:
             snapshot["funded"] = False
         return snapshot
+
+    def verify_gateway_binding(self, gateway: Any) -> dict[str, Any]:
+        """Ensure A2M routes Hyperliquid orders to the exact same wallet as bare/oracle."""
+        report = gateway.reconcile(self.name, adopt_external=False)
+        acct_key = report.get("account_key") if isinstance(report, dict) else None
+        gw_ref = str((acct_key or {}).get("account_ref") or "").strip()
+        gw_env = str((acct_key or {}).get("environment") or "").strip()
+        local_ref = str(self.info.user or "").strip()
+        if gw_ref and local_ref and gw_ref.lower() != local_ref.lower():
+            raise PreconditionError(
+                f"Hyperliquid account mismatch: bare/oracle targets {local_ref}, "
+                f"but A2M gateway is bound to {gw_ref} (environment={gw_env or 'unknown'}). "
+                "Switch the connected Hyperliquid account in FinaiWay or align HL_ACCOUNT_ADDRESS "
+                "and HL_API_WALLET_KEY before running."
+            )
+        return {"ok": True, "local_account": local_ref, "gateway_account": gw_ref, "environment": gw_env}

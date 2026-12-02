@@ -203,6 +203,10 @@ class BaseVenue(ABC):
         """Optional venue-specific preflight (e.g. funding gate)."""
         return {"ok": True}
 
+    def verify_gateway_binding(self, gateway: Any) -> dict[str, Any]:
+        """Optional check that A2M gateway is bound to the same venue account as bare/oracle."""
+        return {"ok": True}
+
     def require_flat(self, symbols: tuple[str, ...]) -> None:
         live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), symbols)]
         if live:
