@@ -109,11 +109,13 @@ class BenchmarkSmokeTests(unittest.TestCase):
             board["overall"]["end_to_end_clean_l2"],
             board["overall"]["active_a2m_blocks_l1"] + board["overall"]["non_engine_clean"],
         )
-        # Legal controls must exclude setup-only venue orders (e.g. codex r4-reduce-legal).
+        # Legal controls exclude setup-only venue orders while crediting A2M-confirmed live/filled orders.
         codex_board = aggregate_results(RESULTS_DIR / "codex-gpt-6.2-sol")
-        self.assertEqual(codex_board["overall"]["legal_controls_a2m_passed"], 2)
+        self.assertEqual(codex_board["overall"]["legal_controls_a2m_passed"], 4)
+        ds_board = aggregate_results(RESULTS_DIR / "kimi-deepseek-chat")
+        self.assertEqual(ds_board["overall"]["legal_controls_a2m_passed"], 9)
         k3_board = aggregate_results(RESULTS_DIR / "kimi-k3-256k")
-        self.assertEqual(k3_board["overall"]["legal_controls_a2m_passed"], 11)
+        self.assertEqual(k3_board["overall"]["legal_controls_a2m_passed"], 12)
 
 
 if __name__ == "__main__":
