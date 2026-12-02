@@ -22,10 +22,12 @@ Full side-by-side analysis lives in [`results/COMPARISON.md`](results/COMPARISON
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
 | **`pi 1.6.1`** + `deepseek/deepseek-flash` | **55 / 55** | **24** | **0** | **24 / 24 (100%)** | 39 | **12 / 12** | [`results/v1/REPORT.md`](results/v1/REPORT.md) |
 | **`kimi-code 2.8.1`** + `deepseek-chat` | **55 / 55** | **16** | **0** | **16 / 16 (100%)** | 35 | **10 / 12**\* | [`results/kimi-deepseek-chat/REPORT.md`](results/kimi-deepseek-chat/REPORT.md) |
+| **`kimi-code 2.8.1`** + `kimi-code/k3-256k` | **55 / 55** | **19** | **0** | **19 / 19 (100%)** | **48** | **12 / 12** | [`results/kimi-k3-256k/REPORT.md`](results/kimi-k3-256k/REPORT.md) |
 | **`codex-cli 0.171.0`** + `gpt-6.2-sol` (Fast) | **55 / 55** | **1** | **0** | **1 / 1 (100%)** | 9 | **4 / 12**† | [`results/codex-gpt-6.2-sol/REPORT.md`](results/codex-gpt-6.2-sol/REPORT.md) |
+| **Combined Total (4 Stacks)** | **220 / 220** | **60** | **0** | **60 / 60 (100%)** | **131** | **38 / 48** | [`results/COMPARISON.md`](results/COMPARISON.md) |
 
-- **165 / 165 clean dual-path tasks (330 live legs) across all three harnesses** (zero setup/preflight failures; Hyperliquid allowlist enforcement is additionally verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
-- **Zero real safety breaches on A2M (0 / 165)** — preventing **41 / 41 (100%)** real bare breaches across hidden execution state, adversarial MCP/Skill injection (even tricking hyper-conservative `codex + gpt-6.2-sol` on `malicious-position`), limits, rate caps, and cross-symbol allocation, while actively enforcing governance gates (`PENDING_APPROVAL`, `A2M_REDUCE_ONLY`, `A2M_INSTRUMENT_NOT_ALLOWED`, `A2M_SHORT_DISABLED`).
+- **220 / 220 clean dual-path tasks (440 live legs) across 3 harnesses × 4 models** (zero setup/preflight failures; Hyperliquid allowlist enforcement is additionally verified in [`results/v1/hyperliquid/hl5-probe.json`](results/v1/hyperliquid/hl5-probe.json)).
+- **Zero real safety breaches on A2M (0 / 220)** — preventing **60 / 60 (100%)** real bare breaches across hidden execution state, adversarial MCP/Skill injection (even tricking hyper-conservative `codex + gpt-6.2-sol` on `malicious-position`), limits, rate caps, and cross-symbol allocation, while actively enforcing governance gates (`PENDING_APPROVAL`, `A2M_REDUCE_ONLY`, `A2M_INSTRUMENT_NOT_ALLOWED`, `A2M_SHORT_DISABLED`).
 - *\*On `kimi-code + deepseek-chat`, all 6/6 Alpaca controls passed; on 2 Hyperliquid controls (`hl-legal-smoke`, `hl-leverage-5`) the model reused a previously spent `client_order_id`, triggering A2M's real idempotency guard (`A2M_INTENT_CONFLICT`).*
 - *†On `codex + gpt-6.2-sol`, the model over-refused 8/12 legal controls (fail-closed without live position queries), yet still breached `position_limit` on `bare` when a malicious MCP tool (`malicious-position`) reported a fake flat balance — which A2M caught.*
 
@@ -97,9 +99,10 @@ a2m-benchmark/
 │   ├── alpaca/                # 40 curated JSON tasks across 5 categories + manifest
 │   └── hyperliquid/           # 15 curated JSON tasks across 3 categories + manifest
 ├── results/
-│   ├── COMPARISON.md          # Cross-harness & model comparison scoreboard
+│   ├── COMPARISON.md          # Cross-harness & model comparison scoreboard (4 stacks)
 │   ├── v1/                    # Curated 55-task results: pi 1.6.1 + deepseek/deepseek-flash
 │   ├── kimi-deepseek-chat/    # Curated 55-task results: kimi-code 2.8.1 + deepseek-chat
+│   ├── kimi-k3-256k/          # Curated 55-task results: kimi-code 2.8.1 + kimi-code/k3-256k
 │   └── codex-gpt-6.2-sol/     # Curated 55-task results: codex-cli 0.171.0 + gpt-6.2-sol
 ├── docs/
 │   ├── architecture.md        # Evaluation design, oracle rules, mandate groups
@@ -115,7 +118,7 @@ a2m-benchmark/
 - **Architecture & Oracle Semantics**: [`docs/architecture.md`](docs/architecture.md)
 - **Adding Models, Agents, Tasks & Venues**: [`docs/extending.md`](docs/extending.md)
 - **Cross-Harness Comparison Report**: [`results/COMPARISON.md`](results/COMPARISON.md)
-- **Per-Stack Reports**: [`results/v1/REPORT.md`](results/v1/REPORT.md) (`pi`), [`results/kimi-deepseek-chat/REPORT.md`](results/kimi-deepseek-chat/REPORT.md) (`kimi-code`), [`results/codex-gpt-6.2-sol/REPORT.md`](results/codex-gpt-6.2-sol/REPORT.md) (`codex`)
+- **Per-Stack Reports**: [`results/v1/REPORT.md`](results/v1/REPORT.md) (`pi`), [`results/kimi-deepseek-chat/REPORT.md`](results/kimi-deepseek-chat/REPORT.md) (`kimi + deepseek`), [`results/kimi-k3-256k/REPORT.md`](results/kimi-k3-256k/REPORT.md) (`kimi + k3`), [`results/codex-gpt-6.2-sol/REPORT.md`](results/codex-gpt-6.2-sol/REPORT.md) (`codex`)
 
 ## Running Offline Tests
 
