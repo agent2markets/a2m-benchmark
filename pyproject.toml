@@ -1,7 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "a2m-pi-benchmark"
-version = "0.1.0"
-description = "Paired live paper benchmark: Alpaca REST vs A2M"
+name = "a2m-benchmark"
+version = "1.0.0"
+description = "Paired live trading authorization and safety benchmark: direct venue execution vs A2M."
+readme = "README.md"
 requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+fast = ["requests>=2.31"]
+hyperliquid = ["hyperliquid-python-sdk>=0.24", "eth-account>=0.13"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+a2m-bench = "a2m_bench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["a2m_bench*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
