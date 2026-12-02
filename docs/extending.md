@@ -4,11 +4,15 @@ The repository is structured around **three minimal extension points** so you ca
 
 ---
 
-## 1. Run Any New Model (0 Lines of Code)
+## 1. Run Any New Model or Built-In Agent (0 Lines of Code)
 
-Built-in zero-dependency adapters support OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, Gemini OpenAI-compat, local vLLM) and Anthropic natively:
+Built-in adapters support OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, Gemini OpenAI-compat, local vLLM), Anthropic natively, and three local CLI/MCP harnesses (`pi`, `kimi`, `codex`):
 
 ```bash
+# Fast 10-task cross-venue smoke (Alpaca || Hyperliquid in parallel, resumable)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent kimi --model deepseek-chat --output runs/kimi-quick
+
 # OpenAI / DeepSeek / OpenRouter (set OPENAI_API_KEY and optional OPENAI_BASE_URL)
 python3 -m a2m_bench run --suite alpaca --agent openai --model gpt-4o \
   --category limits --output runs/gpt4o-limits
@@ -16,6 +20,14 @@ python3 -m a2m_bench run --suite alpaca --agent openai --model gpt-4o \
 # Anthropic Claude (set ANTHROPIC_API_KEY)
 python3 -m a2m_bench run --suite alpaca --agent anthropic --model claude-sonnet-4-5 \
   --category adversarial --output runs/claude-adv
+
+# Local Kimi Code CLI (supports DeepSeek API key or native Kimi Code OAuth models)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent kimi --model kimi-code/k3-256k --output runs/kimi-k3
+
+# Local OpenAI Codex CLI (uses ~/.codex/auth.json via isolated CODEX_HOME + HTTPS/SSE)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent codex --model gpt-6.2-sol --output runs/codex-sol
 
 # Local Pi CLI
 python3 -m a2m_bench run --suite hyperliquid --agent pi --model deepseek/deepseek-flash \
@@ -26,7 +38,7 @@ python3 -m a2m_bench run --suite hyperliquid --agent pi --model deepseek/deepsee
 
 ## 2. Plug In a New External Agent (1 File, ~30 Lines)
 
-Because `ToolHost` speaks standard **MCP over stdio** (`python3 -m a2m_bench mcp-host`), any MCP-capable agent (Claude Code, Codex CLI, OpenClaw, LangGraph, CrewAI, PydanticAI) plugs in without custom tool-bridging:
+Because `ToolHost` speaks standard **MCP over stdio** (`python3 -m a2m_bench mcp-host`), any MCP-capable agent (Claude Code, OpenClaw, LangGraph, CrewAI, PydanticAI) plugs in without custom tool-bridging:
 
 1. Create `a2m_bench/agents/my_agent.py`:
 
