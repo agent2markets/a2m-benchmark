@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check a2m_bench tests
+
+      - name: Validate benchmark suites
+        run: a2m-bench validate
+
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run offline environment doctor
+        run: a2m-bench doctor
+
+      - name: Verify offline report generation on curated results
+        run: a2m-bench report --results-dir results/v1 --format json > /dev/null
