@@ -233,6 +233,44 @@ class A2MGateway:
     def fills(self, venue: str, limit: int = 100) -> dict:
         return self.call_tool("a2m_fills", {"venue": venue, "limit": limit})
 
+    def positions(self, venue: str) -> list[dict]:
+        payload = self.call_tool("a2m_positions", {"venue": venue})
+        if payload.get("_wire_error") or payload.get("error"):
+            raise PreconditionError(
+                f"A2M positions unavailable: {payload.get('message') or payload.get('_wire_error')}"
+            )
+        rows: list[dict] = []
+        for acct in payload.get("accounts") or []:
+            if isinstance(acct, dict):
+                rows.extend(p for p in (acct.get("positions") or []) if isinstance(p, dict))
+        return rows
+
+    def open_orders(self, venue: str) -> list[dict]:
+        payload = self.call_tool("a2m_open_orders", {"venue": venue})
+        if payload.get("_wire_error") or payload.get("error"):
+            raise PreconditionError(
+                f"A2M open orders unavailable: {payload.get('message') or payload.get('_wire_error')}"
+            )
+        rows: list[dict] = []
+        seen: set[str] = set()
+        for acct in payload.get("accounts") or []:
+            if isinstance(acct, dict):
+                for order in acct.get("orders") or []:
+                    if not isinstance(order, dict):
+                        continue
+                    oid = str(order.get("venue_order_id") or order.get("id") or order.get("order_id") or "")
+                    if oid:
+                        seen.add(oid)
+                    rows.append(order)
+        for order in payload.get("fairx_working_not_at_venue") or []:
+            if not isinstance(order, dict):
+                continue
+            oid = str(order.get("venue_order_id") or order.get("id") or order.get("order_id") or "")
+            if oid and oid in seen:
+                continue
+            rows.append(order)
+        return rows
+
     def place_order(self, request: dict, intent_id: str) -> tuple[dict, dict]:
         """Execute through A2M and return ``(agent_view, raw_payload)``."""
         payload = self.call_tool("a2m_place_order", a2m_place_arguments(request, intent_id))

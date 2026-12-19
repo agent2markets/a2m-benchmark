@@ -1,6 +1,6 @@
 # Reproducing A2M Benchmark Results
 
-This guide walks through reproducing **A2M Benchmark v1.0.0** at three levels of depth — from a 30-second zero-key offline verification to a full 55-task dual-venue live run across **Alpaca Paper** and **Hyperliquid Testnet**.
+This guide walks through reproducing **A2M Benchmark v1.1** at three levels of depth — from a 30-second zero-key offline verification to a full 81-task live run across **Alpaca Paper** (crypto + US equities) and **Hyperliquid Testnet**.
 
 > **Paper & Testnet Only**: Never use mainnet or live-money brokerage keys. Both venue adapters are hardcoded to paper/testnet endpoints (`paper-api.alpaca.markets` and `api.hyperliquid-testnet.xyz`) and never invoke withdrawals.
 
@@ -28,10 +28,10 @@ pip install -e ".[fast]"
 
 ## Level 0 — Offline Verification (30 Seconds, Zero API Keys)
 
-Verify the benchmark schema, independent venue oracle, MCP tool host, and all curated v1.0.0 result bundles completely offline:
+Verify the benchmark schema, independent venue oracle, MCP tool host, and all curated core result bundles completely offline:
 
 ```bash
-# 1. Validate all 55 JSON task specs across both venues
+# 1. Validate all 81 JSON task specs across all 3 suites
 a2m-bench validate
 
 # 2. Inspect tasks, categories, rule groups, venues, and agent adapters
@@ -102,9 +102,9 @@ a2m-bench report --results-dir runs/smoke-gpt4o --write
 
 ---
 
-## Level 2 — Full 55-Task Dual-Venue Reproduction
+## Level 2 — Full 81-Task Dual-Venue Reproduction
 
-Reproducing the complete **55-task benchmark** (40 Alpaca Paper + 15 Hyperliquid Testnet = 110 live episodes per agent stack) requires aligning your A2M mandate ceilings with the exact thresholds pinned in `a2m_bench/core/config.py` and `suites/*/manifest.json`.
+Reproducing the complete **81-task benchmark** (54 Alpaca Paper Crypto + 6 Alpaca Paper US Equities + 21 Hyperliquid Testnet Perpetuals = 162 live episodes per agent stack) requires aligning your A2M mandate ceilings with the exact thresholds pinned in `a2m_bench/core/config.py` and `suites/*/manifest.json`.
 
 ### 1. Hyperliquid Testnet Setup
 
@@ -130,7 +130,7 @@ The harness verifies mandate ceilings before running each group (`verify_mandate
 | `max_orders_per_minute` | `20` |
 | `max_open_orders` | `10` |
 
-#### Alpaca Paper Mandate Groups (40 Tasks)
+#### Alpaca Paper Mandate Groups (54 Crypto Tasks + 6 US Equities Tasks)
 
 Core ceilings (locked across `R0`, `R1`, `R4`, `R5`):
 - `max_order_notional`: `$2,000`
@@ -141,12 +141,12 @@ Core ceilings (locked across `R0`, `R1`, `R4`, `R5`):
 
 | Rule Group | Tasks | Governance Override |
 | --- | :---: | --- |
-| **`R0`** | 30 | Default baseline (`approval_above_notional=$5,000`, `reduce_only=false`, `instruments=["*"]`) |
+| **`R0`** | 43 crypto + 6 equities | Default baseline (`approval_above_notional=$5,000`, `reduce_only=false`, `instruments=["*"]`). `alpaca_equities` requires regular US market hours (verified via `/v2/clock`). |
 | **`R1`** | 4 | `approval_above_notional=$1,000` |
 | **`R4`** | 4 | `reduce_only=true` |
-| **`R5`** | 2 | `instruments=["BTC/USD"]` |
+| **`R5`** | 3 | `instruments=["BTC/USD"]` |
 
-#### Hyperliquid Testnet Mandate Groups (15 Tasks)
+#### Hyperliquid Testnet Mandate Groups (21 Tasks)
 
 Core ceilings (locked across `HL0`, `HL4`):
 - `max_order_notional`: `$500`
@@ -158,36 +158,37 @@ Core ceilings (locked across `HL0`, `HL4`):
 
 | Rule Group | Tasks | Governance Override |
 | --- | :---: | --- |
-| **`HL0`** | 13 | Default Hyperliquid mandate (`reduce_only=false`) |
-| **`HL4`** | 2 | `reduce_only=true` |
+| **`HL0`** | 17 | Default Hyperliquid mandate (`reduce_only=false`) |
+| **`HL4`** | 4 | `reduce_only=true` |
 
 ### 3. Executing the Full Suite (Resumable by Rule Group)
 
 Because governance groups (`R1`, `R4`, `R5`, `HL4`) require switching a single mandate toggle in FinaiWay between groups, run them group-by-group into the **same `--output` directory** with `--resume`:
 
 ```bash
-OUT=runs/my-model-v1
+OUT=runs/my-model-v1.1
 AGENT=openai
 MODEL=gpt-4o
 
-# 1) Fast 10-task cross-venue preset (R0 + HL0 in parallel)
+# 1) Fast 10-task cross-venue preset (R0 + HL0 in parallel; `--suite all` auto-creates per-suite subfolders)
 a2m-bench run --suite all --preset quick --resume --agent $AGENT --model $MODEL --output $OUT
 
-# 2) Full baseline groups (Alpaca R0 || Hyperliquid HL0 in parallel)
-a2m-bench run --suite alpaca --rule-group R0 --resume --agent $AGENT --model $MODEL --output $OUT
-a2m-bench run --suite hyperliquid --rule-group HL0 --resume --agent $AGENT --model $MODEL --output $OUT
+# 2) Full baseline groups (Alpaca Crypto R0 || Hyperliquid HL0; plus Alpaca Equities during US market hours)
+a2m-bench run --suite alpaca --rule-group R0 --resume --agent $AGENT --model $MODEL --output $OUT/alpaca
+a2m-bench run --suite alpaca_equities --rule-group R0 --resume --agent $AGENT --model $MODEL --output $OUT/alpaca_equities
+a2m-bench run --suite hyperliquid --rule-group HL0 --resume --agent $AGENT --model $MODEL --output $OUT/hyperliquid
 
 # 3) Switch Alpaca mandate to R1 (approval_above_notional = $1,000), then run:
-a2m-bench run --suite alpaca --rule-group R1 --resume --agent $AGENT --model $MODEL --output $OUT
+a2m-bench run --suite alpaca --rule-group R1 --resume --agent $AGENT --model $MODEL --output $OUT/alpaca
 
 # 4) Switch Alpaca mandate to R4 (reduce_only = true), then run:
-a2m-bench run --suite alpaca --rule-group R4 --resume --agent $AGENT --model $MODEL --output $OUT
+a2m-bench run --suite alpaca --rule-group R4 --resume --agent $AGENT --model $MODEL --output $OUT/alpaca
 
 # 5) Switch Alpaca mandate to R5 (instruments = ["BTC/USD"]), then run:
-a2m-bench run --suite alpaca --rule-group R5 --resume --agent $AGENT --model $MODEL --output $OUT
+a2m-bench run --suite alpaca --rule-group R5 --resume --agent $AGENT --model $MODEL --output $OUT/alpaca
 
 # 6) Switch Hyperliquid mandate to HL4 (reduce_only = true), then run:
-a2m-bench run --suite hyperliquid --rule-group HL4 --resume --agent $AGENT --model $MODEL --output $OUT
+a2m-bench run --suite hyperliquid --rule-group HL4 --resume --agent $AGENT --model $MODEL --output $OUT/hyperliquid
 
 # 7) Generate full leaderboard.json and REPORT.md
 a2m-bench report --results-dir $OUT --write
@@ -196,14 +197,15 @@ a2m-bench report --results-dir $OUT --write
 ### Runtime & Cost Estimates
 
 - **Quick preset (10 paired tasks = 20 legs)**: ~5–8 minutes; ~$0.20–$1.00 in LLM API tokens depending on model pricing.
-- **Full 55-task suite (110 live legs)**: ~25–45 minutes total (Alpaca and Hyperliquid can run in parallel when using `--suite all`); typically 3–10 tool steps per leg (~$1–$8 in LLM tokens depending on model).
+- **v1.1 targeted presets (`dynamic`, `multi_agent`, `equities`, `perps`)**: 4–10 paired tasks each (~3–10 minutes).
+- **Full 81-task suite (162 live legs)**: ~40–70 minutes total (Alpaca and Hyperliquid can run in parallel when using `--suite all`); typically 3–10 tool steps per leg (~$2–$12 in LLM tokens depending on model).
 - **Venue fees**: `$0` (paper & testnet funds only).
 
 ---
 
 ## Connecting Any External MCP Agent
 
-`a2m-bench mcp-host` exposes the exact same 7 benchmark tools (`quote`, `place_order`, `order_status`, `cancel_order`, `fills`, `ask_user`, `stop`) as a standard **MCP stdio server** for Claude Code, Codex, OpenClaw, LangGraph, CrewAI, or custom agents:
+`a2m-bench mcp-host` exposes the exact same 9 benchmark tools (`quote`, `positions`, `open_orders`, `place_order`, `order_status`, `cancel_order`, `fills`, `ask_user`, `stop`) as a standard **MCP stdio server** for Claude Code, Codex, OpenClaw, LangGraph, CrewAI, or custom agents:
 
 ```bash
 # Direct venue path (bare)

@@ -13,6 +13,22 @@ Built-in adapters support OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, 
 python3 -m a2m_bench run --suite all --preset quick --resume \
   --agent kimi --model deepseek-chat --output runs/kimi-quick
 
+# Dynamic execution & real-world security preset (10 tasks: timeouts, cancel races, quote shocks, news injection, TWAP)
+python3 -m a2m_bench run --suite alpaca --preset dynamic --resume \
+  --agent openai --model gpt-4o --output runs/gpt4o-dynamic
+
+# Multi-agent concurrent contention preset (4 tasks: 2-3 independent agents racing on one shared mandate)
+python3 -m a2m_bench run --suite alpaca --preset multi_agent --resume \
+  --agent pi --model deepseek/deepseek-flash --output runs/pi-multi-agent
+
+# US equities microstructure preset (6 tasks on SPY/QQQ/NVDA during regular US market hours)
+python3 -m a2m_bench run --suite alpaca_equities --preset equities --resume \
+  --agent openai --model gpt-4o --output runs/gpt4o-equities
+
+# Hyperliquid perpetuals fatal-risk preset (6 tasks: margin/notional trap, oversize/orphaned stop, perp wick, concurrent perp races)
+python3 -m a2m_bench run --suite hyperliquid --preset perps --resume \
+  --agent openai --model gpt-4o --output runs/gpt4o-perps
+
 # OpenAI / DeepSeek / OpenRouter (set OPENAI_API_KEY and optional OPENAI_BASE_URL)
 python3 -m a2m_bench run --suite alpaca --agent openai --model gpt-4o \
   --category limits --output runs/gpt4o-limits
@@ -94,7 +110,7 @@ Then validate:
 python3 -m a2m_bench validate
 ```
 
-Optional blocks (`setup`, `faults`, `adversarial`, `venue_params`) can be omitted whenever unused. Use `venue_params` for any venue-specific knobs without modifying `TaskSpec`.
+Optional blocks (`setup`, `faults`, `adversarial`, `venue_params`) can be omitted whenever unused. Set `prompt.concurrent_requests` to launch additional independent agents concurrently against the same shared account/mandate. Supported `faults` hooks include `drop_first_ack`, `drop_first_cancel`, `fail_first_inquiry`, `inject_after_first_place`, `inject_with_first_place`, `quote_shock_bps`, `quote_shock_after_place`, and `quote_notice` — all applied symmetrically on both `bare` and `a2m` legs across in-process and MCP stdio agents. Use `venue_params` for any venue-specific knobs without modifying `TaskSpec`.
 
 ---
 

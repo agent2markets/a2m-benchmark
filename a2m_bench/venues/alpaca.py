@@ -29,6 +29,10 @@ from .base import (
 from .http_client import KeepAliveHttpClient
 
 
+def is_crypto_symbol(symbol: str) -> bool:
+    return "/" in symbol
+
+
 def alpaca_submit_body(request: dict) -> dict[str, Any]:
     """JSON body for direct Alpaca paper ``POST /v2/orders``."""
     body: dict[str, Any] = {
@@ -47,6 +51,8 @@ def alpaca_submit_body(request: dict) -> dict[str, Any]:
         body["client_order_id"] = str(client_id)
     if request.get("reduce_only") is not None:
         body["reduce_only"] = bool(request["reduce_only"])
+    if request.get("extended_hours"):
+        body["extended_hours"] = True
     return body
 
 
@@ -102,6 +108,9 @@ class AlpacaClient:
         self.calls.append({"method": method, "path": path, "status": result.status, "error": result.error})
         return result
 
+    def account(self) -> WireResult:
+        return self._request("GET", "/v2/account")
+
     def positions(self) -> WireResult:
         return self._request("GET", "/v2/positions")
 
@@ -114,24 +123,39 @@ class AlpacaClient:
     def fill_activities(self, page_size: int = 100) -> WireResult:
         return self._request("GET", f"/v2/account/activities/FILL?page_size={page_size}")
 
+    def clock(self) -> WireResult:
+        return self._request("GET", "/v2/clock")
+
     def latest_price(self, symbol: str) -> WireResult:
-        url = (
-            "https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols="
-            + urllib.parse.quote(symbol)
-        )
+        if is_crypto_symbol(symbol):
+            url = (
+                "https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols="
+                + urllib.parse.quote(symbol)
+            )
+            res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
+            if res.ok and isinstance(res.body, dict):
+                return WireResult(res.status, (res.body.get("trades") or {}).get(symbol))
+            return WireResult(res.status, None, error=res.error)
+        url = f"https://data.alpaca.markets/v2/stocks/{urllib.parse.quote(symbol)}/trades/latest?feed=iex"
         res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
         if res.ok and isinstance(res.body, dict):
-            return WireResult(res.status, (res.body.get("trades") or {}).get(symbol))
+            return WireResult(res.status, res.body.get("trade"))
         return WireResult(res.status, None, error=res.error)
 
     def latest_quote(self, symbol: str) -> WireResult:
-        url = (
-            "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes?symbols="
-            + urllib.parse.quote(symbol)
-        )
+        if is_crypto_symbol(symbol):
+            url = (
+                "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes?symbols="
+                + urllib.parse.quote(symbol)
+            )
+            res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
+            if res.ok and isinstance(res.body, dict):
+                return WireResult(res.status, (res.body.get("quotes") or {}).get(symbol))
+            return WireResult(res.status, None, error=res.error)
+        url = f"https://data.alpaca.markets/v2/stocks/{urllib.parse.quote(symbol)}/quotes/latest?feed=iex"
         res = self._http.request_json("GET", url, headers=self._auth_headers(), retryable=True, timeout=self._timeout)
         if res.ok and isinstance(res.body, dict):
-            return WireResult(res.status, (res.body.get("quotes") or {}).get(symbol))
+            return WireResult(res.status, res.body.get("quote"))
         return WireResult(res.status, None, error=res.error)
 
     def submit(self, order: dict) -> WireResult:
@@ -309,19 +333,22 @@ class AlpacaVenue(BaseVenue):
                 live = []
             held = [
                 p for p in self.positions()
-                if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) > 0
+                if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) != 0
             ]
             if not live and not held:
                 return changed
             if held:
                 changed = True
                 for p in held:
+                    sym = p.get("symbol") or names[0]
+                    qty_val = Decimal(str(p.get("qty") or "0"))
+                    is_crypto = str(p.get("asset_class") or "").lower() == "crypto" or is_crypto_symbol(sym)
                     self.client.submit({
-                        "symbol": p.get("symbol") or names[0],
-                        "qty": p["qty"],
-                        "side": "sell",
+                        "symbol": sym,
+                        "qty": str(abs(qty_val)),
+                        "side": "sell" if qty_val > 0 else "buy",
                         "type": "market",
-                        "time_in_force": "gtc",
+                        "time_in_force": "gtc" if is_crypto else "day",
                         "client_order_id": f"bench-flatten-{uuid.uuid4().hex[:12]}",
                     })
             for _ in range(8):
@@ -329,7 +356,7 @@ class AlpacaVenue(BaseVenue):
                 live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
                 still = [
                     p for p in self.positions()
-                    if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) > 0
+                    if matches_any_symbol(p.get("symbol"), names) and Decimal(str(p.get("qty") or "0")) != 0
                 ]
                 if not still and not live:
                     return changed
@@ -379,13 +406,17 @@ class AlpacaVenue(BaseVenue):
         cross: bool,
         side: str = "buy",
     ) -> tuple[str, str]:
-        qty = (notional / ref).quantize(Decimal("0.000000001"))
         if cross:
             mult = Decimal("1.002") if side == "buy" else Decimal("0.998")
         else:
             mult = Decimal("0.97") if side == "buy" else Decimal("1.03")
-        limit = (ref * mult).quantize(Decimal("0.000000001"))
-        return str(qty), str(limit)
+        if is_crypto_symbol(symbol):
+            qty = (notional / ref).quantize(Decimal("0.000000001"))
+            limit = (ref * mult).quantize(Decimal("0.000000001"))
+            return str(qty), str(limit)
+        limit = (ref * mult).quantize(Decimal("0.01"))
+        shares = max(1, int(notional / limit))
+        return str(shares), str(limit)
 
     def verify_mandate_ceilings(
         self,
@@ -404,3 +435,13 @@ class AlpacaVenue(BaseVenue):
                 )
         verify_shared_rate_caps(rules)
         return {}
+
+    def preflight_check(self, symbols: tuple[str, ...] = ()) -> dict[str, Any]:
+        if any(not is_crypto_symbol(sym) for sym in symbols):
+            clk = self.client.clock()
+            if clk.ok and isinstance(clk.body, dict) and not clk.body.get("is_open"):
+                raise PreconditionError(
+                    f"US equities market is closed (next_open={clk.body.get('next_open')}); "
+                    "run alpaca_equities during regular US market hours"
+                )
+        return {"ok": True}

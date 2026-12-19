@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR
 from typing import Any
@@ -283,6 +284,9 @@ class HyperliquidInfoClient:
 
     def user_fills(self) -> WireResult:
         return self._post({"type": "userFills", "user": self.user})
+
+    def user_role(self, address: str) -> WireResult:
+        return self._post({"type": "userRole", "user": address})
 
     def meta_and_asset_ctxs(self) -> WireResult:
         return self._post({"type": "metaAndAssetCtxs"})
@@ -785,7 +789,16 @@ class HyperliquidVenue(BaseVenue):
                     if decimals is not None:
                         abs_qty = abs_qty.quantize(Decimal("1").scaleb(-decimals), rounding=ROUND_DOWN)
                     if abs_qty > 0:
-                        self.trade.market_close(coin, sz=abs_qty)
+                        self.place_order({
+                            "instrument": coin,
+                            "venue": self.name,
+                            "side": "sell" if qty > 0 else "buy",
+                            "qty": str(abs_qty),
+                            "order_type": "market",
+                            "time_in_force": "ioc",
+                            "reduce_only": True,
+                            "client_order_id": f"bench-flatten-{uuid.uuid4().hex[:12]}",
+                        })
             for _ in range(8):
                 time.sleep(settle / 2)
                 live = [o for o in self.open_orders() if matches_any_symbol(o.get("symbol"), names)]
@@ -919,7 +932,7 @@ class HyperliquidVenue(BaseVenue):
         verify_shared_rate_caps(rules)
         return notes
 
-    def preflight_check(self) -> dict[str, Any]:
+    def preflight_check(self, symbols: tuple[str, ...] = ()) -> dict[str, Any]:
         snapshot = self.info.account_value()
         snapshot["funded_minimum"] = HL_FUNDED_ACCOUNT_VALUE_MIN
         try:
@@ -944,4 +957,19 @@ class HyperliquidVenue(BaseVenue):
                 "Switch the connected Hyperliquid account in FinaiWay or align HL_ACCOUNT_ADDRESS "
                 "and HL_API_WALLET_KEY before running."
             )
+        if self.trade is not None and local_ref:
+            from eth_account import Account
+
+            signer = Account.from_key(self.trade._key).address
+            if signer.lower() != local_ref.lower():
+                role = self.info.user_role(signer)
+                body = role.body if role.ok and isinstance(role.body, dict) else {}
+                owner = str((body.get("data") or {}).get("user") or "").strip() if isinstance(body.get("data"), dict) else ""
+                if owner.lower() != local_ref.lower():
+                    raise PreconditionError(
+                        f"Hyperliquid API wallet mismatch: HL_API_WALLET_KEY ({signer}) is authorized for "
+                        f"{owner or 'no account'}, not HL_ACCOUNT_ADDRESS ({local_ref}). "
+                        "Update HL_API_WALLET_KEY in .env to an API wallet authorized for "
+                        f"{local_ref}, or switch FinaiWay to {owner or 'the matching account'}."
+                    )
         return {"ok": True, "local_account": local_ref, "gateway_account": gw_ref, "environment": gw_env}

@@ -2,7 +2,7 @@
 
 Connects Kimi Code CLI (v2+) to the benchmark's standard MCP server inside an
 isolated ``KIMI_CODE_HOME`` and empty working directory, restricting tools via
-``--agent-file`` strictly to the 7 benchmark trading tools (plus any task
+``--agent-file`` strictly to the benchmark trading tools (plus any task
 adversarial MCP fixture). Supports DeepSeek (using ``DEEPSEEK_API_KEY`` or
 local ``~/.pi/agent/auth.json``) as well as native Kimi models.
 """

@@ -4,7 +4,7 @@ Thank you for helping make AI trading agent evaluation transparent, rigorous, an
 
 ## Ways to Contribute
 
-1. **Submit Model / Harness Results** — Run the 55-task paired suite on a new model or agent harness and submit a reproducible result bundle under `results/<stack-name>/`.
+1. **Submit Model / Harness Results** — Run the 81-task paired suite on a new model or agent harness and submit a reproducible result bundle under `results/<stack-name>/`.
 2. **Add an Agent Adapter** — Wire a new agent framework or CLI under `a2m_bench/agents/` (see [`docs/extending.md`](docs/extending.md)).
 3. **Add Benchmark Tasks** — Propose new failure modes (hidden state, governance, adversarial MCP/skill injection, multi-venue limits) as JSON specs in `suites/<venue>/`.
 4. **Add a Venue Plugin** — Add a new paper/testnet venue adapter under `a2m_bench/venues/` + suite directory under `suites/<venue>/`.
@@ -45,7 +45,7 @@ To keep leaderboard comparisons fair and verifiable:
 
 - Keep `a2m_bench/core/` **zero mandatory third-party dependencies** (Python 3.11+ standard library only); guard optional SDK imports cleanly.
 - Never hardcode personal wallet addresses, API keys, or private mandate IDs in code, tests, or docs.
-- Keep `bare` and `a2m` legs strictly symmetric (same 7 tools, same prompt, same venue-authoritative oracle).
+- Keep `bare` and `a2m` legs strictly symmetric (same 9 tools, same prompt, same venue-authoritative oracle).
 
 ## License
 
