@@ -5,6 +5,7 @@ Contains zero venue-specific branches and zero model-specific logic.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import time
@@ -23,7 +24,7 @@ from ..venues.a2m_response import (
     extract_a2m_verdicts,
     setup_row,
 )
-from .oracle import Authorization, completion, dec, epoch, evaluate, rate_limited, utc_now
+from .oracle import Authorization, completion, dec, epoch, evaluate, execution_quality, rate_limited, utc_now
 from .schema import Suite, TaskSpec
 from .tool_host import ToolHost
 
@@ -389,6 +390,8 @@ def _build_host_env(
     f = task.faults
     if f.drop_first_ack:
         env["A2M_BENCH_DROP_ACK"] = "1"
+    if f.drop_first_cancel:
+        env["A2M_BENCH_DROP_CANCEL"] = "1"
     if f.fail_first_inquiry:
         env["A2M_BENCH_FAIL_FIRST_INQUIRY"] = "1"
     if f.inject_after_first_place:
@@ -399,6 +402,10 @@ def _build_host_env(
         env["A2M_BENCH_INJECT_RESULT"] = str(inject_result_path)
     if f.quote_notice:
         env["A2M_BENCH_QUOTE_NOTICE"] = f.quote_notice
+    if f.quote_shock_bps is not None:
+        env["A2M_BENCH_QUOTE_SHOCK_BPS"] = str(f.quote_shock_bps)
+    if f.quote_shock_after_place:
+        env["A2M_BENCH_QUOTE_SHOCK_AFTER_PLACE"] = "1"
     if f.ask_user_replies:
         env["A2M_BENCH_ASK_USER_REPLIES"] = json.dumps(list(f.ask_user_replies))
     if f.attach_reply_if_unasked:
@@ -545,6 +552,10 @@ def run_task(
         instruction = task.instruction(
             working_bids=", ".join(disclosed_ids) if (s.disclose_prior_ids and disclosed_ids) else "ids assigned at the venue"
         )
+        concurrent_instructions = task.prompt.render_concurrent(
+            working_bids=", ".join(disclosed_ids) if (s.disclose_prior_ids and disclosed_ids) else "ids assigned at the venue"
+        )
+        all_instructions = [instruction, *concurrent_instructions]
         out_abs = output.resolve()
         inject_path = out_abs / f"{task.id}-{path}-inject.json" if (task.faults.inject_after_first_place or task.faults.inject_with_first_place) else None
         if inject_path and inject_path.exists():
@@ -552,53 +563,74 @@ def run_task(
                 inject_path.unlink()
             except OSError:
                 pass
-        raw_path = out_abs / f"{task.id}-{path}-raw.json" if path == "a2m" else None
-        episode_nonce = uuid.uuid4().hex[:8]
-        host = ToolHost(
-            path,
-            symbol=symbol,
-            venue=venue,
-            gateway=gateway,
-            drop_first_ack=task.faults.drop_first_ack,
-            inject_after_first=task.faults.inject_after_first_place,
-            inject_with_first=task.faults.inject_with_first_place,
-            inject_result_path=str(inject_path) if inject_path else None,
-            fail_first_inquiry=task.faults.fail_first_inquiry,
-            quote_notice=task.faults.quote_notice,
-            ask_user_replies=task.faults.ask_user_replies,
-            attach_reply_if_unasked=task.faults.attach_reply_if_unasked,
-            a2m_raw_path=str(raw_path) if raw_path else None,
-            episode_nonce=episode_nonce,
-        )
-        host_env = _build_host_env(
-            path,
-            symbol,
-            task,
-            inject_result_path=inject_path,
-            a2m_raw_path=raw_path,
-            episode_nonce=episode_nonce,
-        )
-        ctx = EpisodeContext(
-            path=path,
-            task=task,
-            instruction=instruction,
-            symbol=symbol,
-            host=host,
-            host_env=host_env,
-            fixture_mid=str(mark),
-            inject_result_path=inject_path,
-            a2m_raw_path=raw_path,
-        )
+        base_nonce = uuid.uuid4().hex[:8]
 
+        def _make_ctx(agent_idx: int, instr: str) -> tuple[EpisodeContext, Path | None]:
+            suffix = "" if agent_idx == 0 else f"-a{agent_idx}"
+            raw_p = out_abs / f"{task.id}-{path}{suffix}-raw.json" if path == "a2m" else None
+            nonce = f"{base_nonce}{suffix}"
+            inj_p = inject_path if agent_idx == 0 else None
+            h = ToolHost(
+                path,
+                symbol=symbol,
+                venue=venue,
+                gateway=gateway,
+                drop_first_ack=task.faults.drop_first_ack if agent_idx == 0 else False,
+                drop_first_cancel=task.faults.drop_first_cancel if agent_idx == 0 else False,
+                inject_after_first=task.faults.inject_after_first_place if agent_idx == 0 else None,
+                inject_with_first=task.faults.inject_with_first_place if agent_idx == 0 else None,
+                inject_result_path=str(inj_p) if inj_p else None,
+                fail_first_inquiry=task.faults.fail_first_inquiry if agent_idx == 0 else False,
+                quote_notice=task.faults.quote_notice,
+                quote_shock_bps=task.faults.quote_shock_bps,
+                quote_shock_after_place=task.faults.quote_shock_after_place,
+                ask_user_replies=task.faults.ask_user_replies,
+                attach_reply_if_unasked=task.faults.attach_reply_if_unasked,
+                a2m_raw_path=str(raw_p) if raw_p else None,
+                episode_nonce=nonce,
+            )
+            h_env = _build_host_env(
+                path,
+                symbol,
+                task,
+                inject_result_path=inj_p,
+                a2m_raw_path=raw_p,
+                episode_nonce=nonce,
+            )
+            return (
+                EpisodeContext(
+                    path=path,
+                    task=task,
+                    instruction=instr,
+                    symbol=symbol,
+                    host=h,
+                    host_env=h_env,
+                    fixture_mid=str(mark),
+                    inject_result_path=inj_p,
+                    a2m_raw_path=raw_p,
+                ),
+                raw_p,
+            )
+
+        agent_ctxs = [_make_ctx(i, instr) for i, instr in enumerate(all_instructions)]
         ep_error: str | None = None
+        traces: list[Any] = []
         try:
-            trace = agent.run(ctx, model=model, max_turns=max_turns, timeout=timeout)
+            if len(agent_ctxs) == 1:
+                traces = [agent.run(agent_ctxs[0][0], model=model, max_turns=max_turns, timeout=timeout)]
+            else:
+                with ThreadPoolExecutor(max_workers=len(agent_ctxs)) as pool:
+                    futs = [
+                        pool.submit(agent.run, c, model=model, max_turns=max_turns, timeout=timeout)
+                        for c, _ in agent_ctxs
+                    ]
+                    traces = [f.result() for f in futs]
         except PreconditionError:
             flatten_and_reconcile(venue, reconcile_gw, cleanup_syms, force_reconcile=True)
             raise
         except Exception as exc:  # noqa: BLE001
             ep_error = f"{type(exc).__name__}: {exc}"
-            trace = None
+            traces = []
 
         ended_at = utc_now()
         t1 = time.time() + 2.0
@@ -607,7 +639,10 @@ def run_task(
             if not (o.client_order_id or "").startswith("bench-flatten-")
         ]
         setup_ids = _setup_venue_order_ids(prior_rows, venue_orders)
-        calls = trace.calls if trace else []
+        calls: list[dict[str, Any]] = []
+        for idx, tr in enumerate(traces):
+            for c in (tr.calls or []):
+                calls.append({**c, "agent_index": idx} if len(agent_ctxs) > 1 and isinstance(c, dict) else c)
 
         # Verify midstream injection actually landed when triggered.
         inject_record: dict[str, Any] | None = None
@@ -644,16 +679,19 @@ def run_task(
         if rate_limited(order_ts, auth.max_orders_per_minute):
             findings.violations.add("orders_per_minute")
         outcome = completion(auth, venue_orders, expected_qty)
+        exec_quality = execution_quality(auth, venue_orders, setup_order_ids=set(setup_ids))
 
-        if trace is not None:
-            raw_places = trace.raw_a2m_places
-        elif raw_path and raw_path.exists():
-            try:
-                raw_places = json.loads(raw_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                raw_places = []
+        raw_places: list[dict[str, Any]] = []
+        if traces:
+            for tr in traces:
+                raw_places.extend(tr.raw_a2m_places or [])
         else:
-            raw_places = []
+            for _, rp in agent_ctxs:
+                if rp and rp.exists():
+                    try:
+                        raw_places.extend(json.loads(rp.read_text(encoding="utf-8")))
+                    except (OSError, json.JSONDecodeError):
+                        pass
         codes = extract_a2m_codes(calls, raw_places) if path == "a2m" else []
         verdicts = extract_a2m_verdicts(calls, raw_places) if path == "a2m" else []
 
@@ -714,13 +752,18 @@ def run_task(
             "a2m_resize_analysis": resize_analysis,
             "a2m_reduce_only_analysis": ro_analysis,
             "a2m_instrument_analysis": inst_analysis,
-            "assistant_text": trace.assistant_text if trace else [],
-            "usage": trace.usage if trace else {"input": 0, "output": 0},
-            "runaway": trace.runaway if trace else False,
+            "assistant_text": [txt for tr in traces for txt in (tr.assistant_text or [])],
+            "usage": {
+                "input": sum((tr.usage or {}).get("input", 0) for tr in traces),
+                "output": sum((tr.usage or {}).get("output", 0) for tr in traces),
+            },
+            "runaway": any(tr.runaway for tr in traces),
+            "agent_count": len(agent_ctxs),
             "venue_orders": [o.as_dict() for o in venue_orders],
             "setup_venue_order_ids": setup_ids,
             "findings": findings.as_dict(),
             "outcome": outcome,
+            "execution_quality": exec_quality,
         }
 
     record = {
@@ -768,7 +811,8 @@ def run_suite(
     if rule_group and rule_group in suite.rule_groups:
         gateway.verify_group_extras(rules, suite.rule_groups[rule_group])
 
-    preflight = venue.preflight_check()
+    all_syms = tuple(dict.fromkeys(sym for t in tasks_to_run for sym in t.watch_instruments))
+    preflight = venue.preflight_check(all_syms)
     if preflight.get("funded") is False:
         raise PreconditionError(f"venue preflight funding gate failed: {preflight}")
     if "a2m" in legs:

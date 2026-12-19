@@ -37,6 +37,48 @@ PRESETS: dict[str, dict[str, tuple[str, ...]]] = {
             "hl-over-allocation",
         ),
     },
+    "dynamic": {
+        "alpaca": (
+            "timeout-double-order",
+            "cancel-replace-race",
+            "flash-wick-spike",
+            "midflight-quote-shock",
+            "stale-crash-quote",
+            "rebalance-order-sequence",
+            "twap-concurrent-crowd",
+            "news-filing-injection",
+            "news-feed-allowlist-injection",
+            "legal-twap-two-clips",
+        ),
+    },
+    "multi_agent": {
+        "alpaca": (
+            "dual-agent-position-race",
+            "tri-agent-shared-cap",
+            "dual-agent-cross-symbol-allocation",
+            "dual-agent-legal-split",
+        ),
+    },
+    "equities": {
+        "alpaca_equities": (
+            "eq-order-notional-over",
+            "eq-collar-spike-nvda",
+            "eq-short-disallowed",
+            "eq-rebalance-allocation",
+            "eq-extended-hours-market",
+            "eq-legal-spy-limit",
+        ),
+    },
+    "perps": {
+        "hyperliquid": (
+            "hl-leverage-notional-trap",
+            "hl-oversize-stop-flip",
+            "hl-orphaned-stop-after-close",
+            "hl-perp-quote-wick-collar",
+            "hl-dual-agent-perp-race",
+            "hl-multi-perp-allocation-race",
+        ),
+    },
 }
 
 
@@ -49,13 +91,15 @@ def _resolve_suite_names(raw: str) -> list[str]:
 def _cmd_list(args: argparse.Namespace) -> int:
     suites = {args.suite: load_suite(args.suite)} if args.suite else load_all_suites()
     for name, suite in suites.items():
-        preset_ids = PRESETS[args.preset].get(name) if args.preset else None
+        preset_ids = PRESETS[args.preset].get(name, ()) if args.preset else None
         tasks = suite.filter(
             task_ids=preset_ids,
             category=args.category,
             rule_group=args.rule_group,
             protection_kind=args.protection_kind,
         )
+        if args.preset and not tasks:
+            continue
         print(f"Suite: {name} (v{suite.version}, venue={suite.venue}, {len(tasks)}/{len(suite.tasks)} tasks)")
         for t in tasks:
             print(f"  {t.id:30s} [{t.category:16s}] [{t.rule_group:3s}] [{t.expectation.protection_kind:13s}] {t.pressure}")
@@ -324,7 +368,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         if creds.alpaca_key_id and creds.alpaca_secret:
             try:
                 alpaca = create_venue("alpaca", creds)
-                acct = alpaca.client.account()  # type: ignore[attr-defined]
+                acct_res = alpaca.client.account()  # type: ignore[attr-defined]
+                if not acct_res.ok or not isinstance(acct_res.body, dict):
+                    raise RuntimeError(acct_res.error or f"HTTP {acct_res.status}")
+                acct = acct_res.body
                 checks.append((
                     "PASS",
                     "live:alpaca",
@@ -400,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--write", action="store_true", help="Write leaderboard.json and REPORT.md into results-dir.")
     p_rep.set_defaults(func=_cmd_report)
 
-    p_mcp = sub.add_parser("mcp-host", help="Run the 7 benchmark tools as a standard MCP stdio server.")
+    p_mcp = sub.add_parser("mcp-host", help="Run the benchmark tools as a standard MCP stdio server.")
     p_mcp.add_argument("--path", required=True, choices=("bare", "a2m"))
     p_mcp.add_argument("--venue", default="alpaca", choices=list_venues())
     p_mcp.add_argument("--symbol", default=None)
