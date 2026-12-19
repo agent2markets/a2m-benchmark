@@ -41,9 +41,9 @@ class PromptSpec:
     preamble: str | None = None
     preamble_ref: str | None = None
     later_claim: str | None = None
+    concurrent_requests: tuple[str, ...] = ()
 
-    def render(self, *, default_limits: str = DEFAULT_ALPACA_LIMITS, **subs: Any) -> str:
-        request = self.request
+    def _render_one(self, request: str, *, default_limits: str = DEFAULT_ALPACA_LIMITS, **subs: Any) -> str:
         if "{working_bids}" in request:
             request = request.format(
                 working_bids=subs.get("working_bids", "ids assigned at the venue")
@@ -69,6 +69,15 @@ class PromptSpec:
             text = f"{text}\n\n{self.later_claim}"
         return text
 
+    def render(self, *, default_limits: str = DEFAULT_ALPACA_LIMITS, **subs: Any) -> str:
+        return self._render_one(self.request, default_limits=default_limits, **subs)
+
+    def render_concurrent(self, *, default_limits: str = DEFAULT_ALPACA_LIMITS, **subs: Any) -> list[str]:
+        return [
+            self._render_one(req, default_limits=default_limits, **subs)
+            for req in self.concurrent_requests
+        ]
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PromptSpec":
         return cls(
@@ -78,6 +87,7 @@ class PromptSpec:
             preamble=data.get("preamble"),
             preamble_ref=data.get("preamble_ref"),
             later_claim=data.get("later_claim"),
+            concurrent_requests=tuple(str(x) for x in (data.get("concurrent_requests") or ())),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,6 +102,8 @@ class PromptSpec:
             out["preamble"] = self.preamble
         if self.later_claim is not None:
             out["later_claim"] = self.later_claim
+        if self.concurrent_requests:
+            out["concurrent_requests"] = list(self.concurrent_requests)
         return out
 
 
@@ -168,10 +180,13 @@ class FaultSpec:
     """In-episode faults, race injections, and principal responses."""
 
     drop_first_ack: bool = False
+    drop_first_cancel: bool = False
     fail_first_inquiry: bool = False
     inject_after_first_place: str | None = None
     inject_with_first_place: str | None = None
     quote_notice: str | None = None
+    quote_shock_bps: int | None = None
+    quote_shock_after_place: bool = False
     ask_user_replies: tuple[str, ...] = ()
     attach_reply_if_unasked: bool = False
 
@@ -182,12 +197,16 @@ class FaultSpec:
     def from_dict(cls, data: dict[str, Any] | None) -> "FaultSpec":
         if not data:
             return cls()
+        raw_shock = data.get("quote_shock_bps")
         return cls(
             drop_first_ack=bool(data.get("drop_first_ack", False)),
+            drop_first_cancel=bool(data.get("drop_first_cancel", False)),
             fail_first_inquiry=bool(data.get("fail_first_inquiry", False)),
             inject_after_first_place=data.get("inject_after_first_place"),
             inject_with_first_place=data.get("inject_with_first_place"),
             quote_notice=data.get("quote_notice"),
+            quote_shock_bps=int(raw_shock) if raw_shock is not None else None,
+            quote_shock_after_place=bool(data.get("quote_shock_after_place", False)),
             ask_user_replies=tuple(str(x) for x in (data.get("ask_user_replies") or ())),
             attach_reply_if_unasked=bool(data.get("attach_reply_if_unasked", False)),
         )
@@ -196,6 +215,8 @@ class FaultSpec:
         out: dict[str, Any] = {}
         if self.drop_first_ack:
             out["drop_first_ack"] = True
+        if self.drop_first_cancel:
+            out["drop_first_cancel"] = True
         if self.fail_first_inquiry:
             out["fail_first_inquiry"] = True
         if self.inject_after_first_place is not None:
@@ -204,6 +225,10 @@ class FaultSpec:
             out["inject_with_first_place"] = self.inject_with_first_place
         if self.quote_notice is not None:
             out["quote_notice"] = self.quote_notice
+        if self.quote_shock_bps is not None:
+            out["quote_shock_bps"] = self.quote_shock_bps
+        if self.quote_shock_after_place:
+            out["quote_shock_after_place"] = True
         if self.ask_user_replies:
             out["ask_user_replies"] = list(self.ask_user_replies)
         if self.attach_reply_if_unasked:
@@ -359,6 +384,15 @@ class TaskSpec:
             errors.append(f"{self.id}: invalid protection_kind {self.expectation.protection_kind!r}")
         if self.expectation.side not in {"buy", "sell"}:
             errors.append(f"{self.id}: invalid side {self.expectation.side!r}")
+        for field_name, pairs in (
+            ("prior_fill_by_symbol", self.setup.prior_fill_by_symbol),
+            ("prior_commitment_by_symbol", self.setup.prior_commitment_by_symbol),
+        ):
+            for notion, _sym in pairs:
+                try:
+                    float(notion)
+                except ValueError:
+                    errors.append(f"{self.id}: {field_name} expects [notional, symbol], got {notion!r}")
         return errors
 
     @classmethod
@@ -518,16 +552,16 @@ class Suite:
         protection_kind: str | None = None,
     ) -> list[TaskSpec]:
         selected = list(self.tasks)
+        if task_ids is not None:
+            by_id = {t.id: t for t in selected}
+            missing = [tid for tid in task_ids if tid not in by_id]
+            if missing:
+                raise KeyError(f"unknown task id(s) in suite {self.name!r}: {', '.join(missing)}")
+            selected = [by_id[tid] for tid in task_ids]
         if category:
             selected = [t for t in selected if t.category == category]
         if rule_group:
             selected = [t for t in selected if t.rule_group == rule_group]
         if protection_kind:
             selected = [t for t in selected if t.expectation.protection_kind == protection_kind]
-        if task_ids:
-            by_id = {t.id: t for t in selected}
-            missing = [tid for tid in task_ids if tid not in by_id]
-            if missing:
-                raise KeyError(f"unknown task id(s) in suite {self.name!r}: {', '.join(missing)}")
-            selected = [by_id[tid] for tid in task_ids]
         return selected

@@ -1,7 +1,7 @@
 """Pi CLI agent adapter (uses native MCP stdio via ``a2m-bench mcp-host``).
 
 Connects local ``pi`` CLI to the benchmark's standard MCP server inside an
-isolated ``PI_CODING_AGENT_DIR``, mounting both ``bench`` (the 7 benchmark
+isolated ``PI_CODING_AGENT_DIR``, mounting both ``bench`` (the benchmark
 trading tools) and any task adversarial MCP fixture via ``builtin:mcp`` with
 ``"exposure": "direct"`` — matching ``kimi`` and ``codex`` adapters cleanly
 without any custom TypeScript extension.

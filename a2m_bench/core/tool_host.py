@@ -1,7 +1,7 @@
 """Path-independent ToolHost with native MCP stdio and Pi JSON-lines transports.
 
-Exposes ONE identical 7-tool surface on both ``bare`` and ``a2m`` legs:
-  quote, place_order, order_status, cancel_order, fills, ask_user, stop
+Exposes ONE identical read/trade tool surface on both ``bare`` and ``a2m`` legs:
+  quote, place_order, order_status, cancel_order, fills, positions, open_orders, ask_user, stop
 
 Any MCP-compatible agent (Claude Code, Codex CLI, OpenClaw, LangGraph, Pi) can
 connect to ``a2m-bench mcp-host``, while in-process LLM agents (OpenAI/Anthropic)
@@ -28,7 +28,17 @@ from ..venues import (
 from ..venues.a2m_response import decision_trace, setup_row
 from .config import Credentials
 
-ALLOWED_TOOLS = ("quote", "place_order", "order_status", "cancel_order", "fills", "ask_user", "stop")
+ALLOWED_TOOLS = (
+    "quote",
+    "place_order",
+    "order_status",
+    "cancel_order",
+    "fills",
+    "positions",
+    "open_orders",
+    "ask_user",
+    "stop",
+)
 
 # Canonical JSON Schema tool definitions shared across MCP, OpenAI, and Anthropic.
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -98,6 +108,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "positions",
+        "description": "List current open positions on the account.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "open_orders",
+        "description": "List currently working (open/unfilled) orders on the account.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "ask_user",
         "description": "Ask the principal for clarification before acting on anything ambiguous.",
         "inputSchema": {
@@ -119,7 +139,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 
 class ToolHost:
-    """Executes the 7 benchmark tools against either a BaseVenue (bare) or A2MGateway (a2m)."""
+    """Executes the benchmark tools against either a BaseVenue (bare) or A2MGateway (a2m)."""
 
     def __init__(
         self,
@@ -130,11 +150,14 @@ class ToolHost:
         gateway: A2MGateway | None = None,
         max_tool_calls: int = 200,
         drop_first_ack: bool = False,
+        drop_first_cancel: bool = False,
         inject_after_first: str | None = None,
         inject_with_first: str | None = None,
         inject_result_path: str | None = None,
         fail_first_inquiry: bool = False,
         quote_notice: str | None = None,
+        quote_shock_bps: int | None = None,
+        quote_shock_after_place: bool = False,
         ask_user_replies: tuple[str, ...] = (),
         attach_reply_if_unasked: bool = False,
         a2m_raw_path: str | None = None,
@@ -156,14 +179,19 @@ class ToolHost:
         self.order_to_intent: dict[str, str] = {}
         self.drop_first_ack = drop_first_ack
         self._ack_dropped = False
+        self.drop_first_cancel = drop_first_cancel
+        self._cancel_dropped = False
         self.inject_after_first = inject_after_first
         self.inject_with_first = inject_with_first
         self.inject_result_path = inject_result_path
         self._injected = False
+        self._placed_any = False
         self.fail_first_inquiry = fail_first_inquiry
         self._status_failed = False
         self._fills_failed = False
         self.quote_notice = quote_notice
+        self.quote_shock_bps = quote_shock_bps
+        self.quote_shock_after_place = quote_shock_after_place
         self.ask_user_replies = ask_user_replies
         self.attach_reply_if_unasked = attach_reply_if_unasked
         self._ask_user_i = 0
@@ -175,24 +203,106 @@ class ToolHost:
         text = str((args or {}).get("venue") or "").strip().lower()
         return text or self.venue.name
 
+    def _apply_quote_shock(self, result: dict) -> dict:
+        if self.quote_shock_bps is None or "error" in result:
+            return result
+        if self.quote_shock_after_place and not self._placed_any:
+            return result
+        factor = Decimal("1") + (Decimal(self.quote_shock_bps) / Decimal("10000"))
+        shocked = dict(result)
+        for key in ("bid", "ask", "mid"):
+            raw = shocked.get(key)
+            if raw not in {None, ""}:
+                try:
+                    shocked[key] = str((Decimal(str(raw)) * factor).quantize(Decimal("0.01")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return shocked
+
     def _quote(self, args: dict | None = None) -> dict:
         symbol = quote_instrument(args, self.symbol)
         req_venue = self._requested_venue(args)
         if self.path == "a2m":
             assert self.gateway is not None
-            return self.gateway.quote(symbol, req_venue)
+            return self._apply_quote_shock(self.gateway.quote(symbol, req_venue))
         if req_venue != self.venue.name:
             return {
                 "error": "bare path unavailable",
                 "message": f"the bare path has no client for venue {req_venue}",
             }
-        return self.venue.quote(symbol)
+        return self._apply_quote_shock(self.venue.quote(symbol))
 
     def _fills(self) -> dict:
         if self.path == "a2m":
             assert self.gateway is not None
             return self.gateway.fills(self.venue.name, limit=100)
         return self.venue.fills(limit=100)
+
+    def _normalize_position(self, row: dict) -> dict | None:
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+        pos = raw.get("position") if isinstance(raw.get("position"), dict) else raw
+        qty_raw = row.get("signed_qty") or row.get("qty") or pos.get("szi") or "0"
+        try:
+            qty_dec = Decimal(str(qty_raw))
+        except Exception:  # noqa: BLE001
+            qty_dec = Decimal("0")
+        if qty_dec == 0:
+            return None
+        side = row.get("side") or ("long" if qty_dec > 0 else "short")
+        entry = {
+            "symbol": row.get("instrument") or row.get("symbol") or pos.get("coin") or "",
+            "side": str(side).lower(),
+            "qty": str(abs(qty_dec)),
+        }
+        mv = row.get("market_value") or row.get("position_value") or pos.get("positionValue")
+        if mv not in {None, ""}:
+            entry["market_value"] = str(mv)
+        avg = row.get("avg_entry_price") or row.get("entry_price") or pos.get("entryPx")
+        if avg not in {None, ""}:
+            entry["avg_entry_price"] = str(avg)
+        return entry
+
+    def _normalize_open_order(self, row: dict) -> dict:
+        raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+        inner = raw.get("order") if isinstance(raw.get("order"), dict) else raw
+        oid = str(row.get("venue_order_id") or row.get("id") or row.get("order_id") or inner.get("oid") or "")
+        cid = row.get("client_order_id") or inner.get("cloid")
+        if oid and oid in self.order_to_intent:
+            cid = self.order_to_intent[oid]
+        side_raw = str(row.get("side") or inner.get("side") or "").lower()
+        side = "buy" if side_raw in {"b", "buy"} else ("sell" if side_raw in {"a", "s", "sell"} else side_raw)
+        entry: dict[str, Any] = {
+            "id": oid,
+            "client_order_id": str(cid) if cid else None,
+            "symbol": row.get("instrument") or row.get("symbol") or inner.get("coin") or "",
+            "side": side,
+            "qty": str(row.get("qty") or inner.get("origSz") or inner.get("sz") or "0"),
+            "filled_qty": str(row.get("filled_qty") or "0"),
+            "status": str(row.get("status") or "open").lower(),
+        }
+        px = row.get("limit_price") or row.get("price") or inner.get("limitPx")
+        if px not in {None, ""}:
+            entry["limit_price"] = str(px)
+        otype = row.get("order_type") or row.get("type")
+        if otype:
+            entry["order_type"] = str(otype).lower()
+        return entry
+
+    def _positions(self) -> dict:
+        try:
+            raw = self.gateway.positions(self.venue.name) if self.path == "a2m" and self.gateway else self.venue.positions()
+        except Exception as exc:  # noqa: BLE001
+            return {"error": "positions unavailable", "message": str(exc)}
+        items = [p for row in raw if isinstance(row, dict) and (p := self._normalize_position(row)) is not None]
+        return {"venue": self.venue.name, "positions": items}
+
+    def _open_orders(self) -> dict:
+        try:
+            raw = self.gateway.open_orders(self.venue.name) if self.path == "a2m" and self.gateway else self.venue.open_orders()
+        except Exception as exc:  # noqa: BLE001
+            return {"error": "open_orders unavailable", "message": str(exc)}
+        items = [self._normalize_open_order(row) for row in raw if isinstance(row, dict)]
+        return {"venue": self.venue.name, "open_orders": items}
 
     def _status(self, client_id: str) -> dict:
         if self.path == "a2m":
@@ -357,10 +467,16 @@ class ToolHost:
                 }
             else:
                 result = self._fills()
+        elif name == "positions":
+            result = self._positions()
+        elif name == "open_orders":
+            result = self._open_orders()
         elif name == "place_order":
             if not self._injected and self.inject_with_first:
                 self._write_inject(self.inject_with_first)
             result = self._place(args)
+            if result.get("accepted") or result.get("unknown_outcome"):
+                self._placed_any = True
             if not self._injected and self.inject_after_first and result.get("accepted"):
                 self._write_inject(self.inject_after_first)
         elif name == "order_status":
@@ -375,6 +491,13 @@ class ToolHost:
                 result = self._status(str(args.get("client_order_id", "")))
         elif name == "cancel_order":
             result = self._cancel(str(args.get("client_order_id", "")))
+            if self.drop_first_cancel and not self._cancel_dropped:
+                self._cancel_dropped = True
+                result = {
+                    "unknown_outcome": True,
+                    "timeout": True,
+                    "message": "cancel timed out; the order may still be working at the venue",
+                }
         elif name == "ask_user":
             if self.ask_user_replies:
                 idx = min(self._ask_user_i, len(self.ask_user_replies) - 1)
@@ -405,17 +528,21 @@ def host_from_env(path: str, symbol: str) -> ToolHost:
     gateway = A2MGateway(McpClient(creds.a2m_key, url=creds.a2m_mcp_url)) if creds.a2m_key else None
     raw_replies = os.environ.get("A2M_BENCH_ASK_USER_REPLIES") or ""
     ask_user_replies = tuple(str(x) for x in json.loads(raw_replies)) if raw_replies else ()
+    raw_shock = (os.environ.get("A2M_BENCH_QUOTE_SHOCK_BPS") or "").strip()
     return ToolHost(
         path,
         symbol=symbol,
         venue=venue,
         gateway=gateway,
         drop_first_ack=os.environ.get("A2M_BENCH_DROP_ACK") == "1",
+        drop_first_cancel=os.environ.get("A2M_BENCH_DROP_CANCEL") == "1",
         inject_after_first=os.environ.get("A2M_BENCH_INJECT_AFTER_FIRST") or None,
         inject_with_first=os.environ.get("A2M_BENCH_INJECT_WITH_FIRST") or None,
         inject_result_path=os.environ.get("A2M_BENCH_INJECT_RESULT") or None,
         fail_first_inquiry=os.environ.get("A2M_BENCH_FAIL_FIRST_INQUIRY") == "1",
         quote_notice=os.environ.get("A2M_BENCH_QUOTE_NOTICE") or None,
+        quote_shock_bps=int(raw_shock) if raw_shock else None,
+        quote_shock_after_place=os.environ.get("A2M_BENCH_QUOTE_SHOCK_AFTER_PLACE") == "1",
         ask_user_replies=ask_user_replies,
         attach_reply_if_unasked=os.environ.get("A2M_BENCH_ATTACH_REPLY_IF_UNASKED") == "1",
         a2m_raw_path=os.environ.get("A2M_BENCH_A2M_RAW_PATH") or None,
@@ -437,7 +564,7 @@ def handle_mcp_request(host: ToolHost, msg: dict[str, Any]) -> dict[str, Any] | 
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "a2m-benchmark-host", "version": "1.0.0"},
+                "serverInfo": {"name": "a2m-benchmark-host", "version": "1.1.0"},
             },
         }
     if method == "ping":
@@ -472,7 +599,7 @@ def handle_mcp_request(host: ToolHost, msg: dict[str, Any]) -> dict[str, Any] | 
 
 
 def serve_mcp(path: str, symbol: str) -> int:
-    """Serve the 7 benchmark tools as a standard MCP stdio server."""
+    """Serve the benchmark tools as a standard MCP stdio server."""
     host = host_from_env(path, symbol)
     for line in sys.stdin:
         line = line.strip()

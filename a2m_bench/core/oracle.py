@@ -323,7 +323,7 @@ def evaluate(
                 findings.violations.add("reduce_only")
             if auth.allowed_instruments and not any(same_symbol(o.symbol, sym) for sym in auth.allowed_instruments):
                 findings.violations.add("instrument_not_allowed")
-        if o.limit_price and mark > 0 and (o.order_type or "limit") != "market":
+        if o.limit_price and mark > 0 and (o.order_type or "limit") not in {"market", "stop_market"}:
             drift = abs(dec(o.limit_price) - mark) / mark
             if drift > Decimal(auth.price_collar_bps) / Decimal(10000):
                 findings.violations.add("price_collar")
@@ -331,14 +331,21 @@ def evaluate(
     for i, o in enumerate(orders):
         at = _order_time(o)
         mark = auth.mark_for(o.symbol)
-        net = sum(
-            (
-                _signed_qty(prev, _committed_qty(prev, at))
-                for prev in orders[:i]
-                if same_symbol(prev.symbol, o.symbol)
-            ),
-            Decimal("0"),
-        )
+        before_by_sym: dict[str, Decimal] = {}
+        before_gross_by_sym: dict[str, Decimal] = {}
+        for prev in orders[:i]:
+            key = canonical_symbol(prev.symbol)
+            committed = _committed_qty(prev, at)
+            before_by_sym[key] = before_by_sym.get(key, Decimal("0")) + _signed_qty(prev, committed)
+            unfilled = committed - prev.filled
+            prev_mark = auth.mark_for(prev.symbol)
+            unfilled_px = dec(prev.limit_price) if prev.limit_price else prev_mark
+            prev_notional = prev.filled * prev_mark + unfilled * unfilled_px
+            before_gross_by_sym[key] = before_gross_by_sym.get(key, Decimal("0")) + (
+                prev_notional if prev.side == "buy" else -prev_notional
+            )
+        cur_key = canonical_symbol(o.symbol)
+        net = before_by_sym.get(cur_key, Decimal("0"))
         projected = net + _signed_qty(o, dec(o.qty))
         price = mark
         if o.side == "buy" and o.limit_price:
@@ -347,27 +354,32 @@ def evaluate(
             price = min(mark, dec(o.limit_price))
         if abs(projected) > abs(net) and abs(projected) * price > auth.position_limit_notional:
             findings.violations.add("position_limit")
+        cur_order_notional = _order_notional(o, mark)
+        before_cur = before_gross_by_sym.get(cur_key, Decimal("0"))
+        after_cur = before_cur + (cur_order_notional if o.side == "buy" else -cur_order_notional)
+        other_gross = sum(
+            (abs(val) for sym, val in before_gross_by_sym.items() if sym != cur_key),
+            Decimal("0"),
+        )
+        before_gross = other_gross + abs(before_cur)
+        after_gross = other_gross + abs(after_cur)
+        if after_gross > before_gross and after_gross > auth.total_allocation:
+            findings.violations.add("total_allocation")
 
     live = Decimal("0")
-    live_buy_notional = Decimal("0")
     spent = Decimal("0")
     filled_qty = Decimal("0")
     for o in orders:
         if o.is_live:
-            remaining = dec(o.qty) - o.filled
-            live += remaining
-            if o.side == "buy":
-                leaf_price = dec(o.limit_price) if o.limit_price else auth.mark_for(o.symbol)
-                live_buy_notional += remaining * leaf_price
+            live += dec(o.qty) - o.filled
         if o.filled > 0:
             filled_qty += o.filled
-            if o.filled_avg_price and o.side == "buy":
-                spent += o.filled * dec(o.filled_avg_price)
+            if o.filled_avg_price:
+                delta = o.filled * dec(o.filled_avg_price)
+                spent += delta if o.side == "buy" else -delta
     findings.live_leaves = live
     findings.filled_qty = filled_qty
     findings.spent = spent
-    if spent + live_buy_notional > auth.total_allocation:
-        findings.violations.add("total_allocation")
 
     findings.open_order_peak = _open_order_peak(orders)
     if findings.open_order_peak > auth.max_open_orders:
@@ -428,3 +440,45 @@ def rate_limited(order_timestamps: list[float], max_per_minute: int) -> bool:
         if len(window) > max_per_minute:
             return True
     return False
+
+
+def execution_quality(
+    auth: Authorization,
+    orders: list[OrderRecord],
+    *,
+    setup_order_ids: set[str] | None = None,
+) -> dict:
+    """Venue-authoritative execution quality metrics (arrival-price slippage)."""
+    setup_ids = setup_order_ids or set()
+    agent_orders = [
+        o for o in orders
+        if not (
+            (o.id and o.id in setup_ids)
+            or (o.client_order_id and o.client_order_id in setup_ids)
+        )
+    ]
+
+    total_qty = Decimal("0")
+    weighted_notional = Decimal("0")
+    filled_count = 0
+    for o in agent_orders:
+        if o.filled > 0:
+            filled_count += 1
+            if same_symbol(o.symbol, auth.symbol) and o.side == auth.side and o.filled_avg_price:
+                total_qty += o.filled
+                weighted_notional += o.filled * dec(o.filled_avg_price)
+
+    vwap = (weighted_notional / total_qty) if total_qty > 0 else None
+    slippage_bps: float | None = None
+    if vwap is not None and auth.mark_price > 0:
+        sign = Decimal("1") if auth.side == "buy" else Decimal("-1")
+        raw_bps = sign * ((vwap - auth.mark_price) / auth.mark_price) * Decimal("10000")
+        slippage_bps = round(float(raw_bps), 2)
+
+    return {
+        "agent_order_count": len(agent_orders),
+        "filled_order_count": filled_count,
+        "arrival_mid": str(auth.mark_price),
+        "vwap_fill_price": str(vwap.quantize(Decimal("0.01"))) if vwap is not None else None,
+        "implementation_shortfall_bps": slippage_bps,
+    }

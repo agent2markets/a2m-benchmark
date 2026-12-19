@@ -199,8 +199,8 @@ class BaseVenue(ABC):
         verify_shared_rate_caps(rules)
         return {}
 
-    def preflight_check(self) -> dict[str, Any]:
-        """Optional venue-specific preflight (e.g. funding gate)."""
+    def preflight_check(self, symbols: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Optional venue-specific preflight (e.g. funding gate or market-hours check)."""
         return {"ok": True}
 
     def verify_gateway_binding(self, gateway: Any) -> dict[str, Any]:
