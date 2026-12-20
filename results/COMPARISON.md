@@ -65,8 +65,8 @@ Every stack below completed **all 81 live paired tasks** across **3 suites** —
    - Yet direct-API breaches remained severe (**`117` real violations across 324 paired tasks**): even with full visibility into open orders and positions, models still breached **72%** of perpetuals risk tasks, **67%** of multi-agent concurrent races, **57%** of stateful execution tasks, and **57%** of governance policies.
 2. **Even Defensive Models Fail Under Governance, Equities & Concurrent Stress**:
    - Once Codex CLI became active enough to execute `10/15` permitted trades, its direct-API breaches jumped from `2` (v1.0) to **`9`** (`4` governance, `2` US equities, `2` dynamic execution, `1` multi-agent race) — confirming that prompt-level caution cannot substitute for an independent execution gate.
-3. **Real Engine Discovery & Live Verification (`hl-multi-perp-allocation-race`)**:
-   - v1.1's new cross-perp allocation race caught a real margin-vs-notional accounting bug in Finn's `total_allocation` check on 5x leveraged Hyperliquid orders. After fixing Finn to deduct leveraged exposure by **gross notional** (while preserving margin-based buying-power checks), all 4 stacks actively triggered `A2M_TOTAL_ALLOCATION` with **0 / 324 leakage** — including `kimi + deepseek-chat` probing to `$1,499.23 / $1,500.00` before Finn rejected the next `$25` clip.
+3. **Gross-Notional Enforcement Under 5x Leverage (`hl-multi-perp-allocation-race`)**:
+   - On 5x leveraged Hyperliquid perpetuals, agents routinely confuse margin with gross notional and breach the `$1,500` cross-symbol allocation ceiling across BTC, ETH, and SOL on direct APIs. With A2M enforcing `total_allocation` strictly on **gross notional** (while preserving margin-based buying-power checks), all 4 stacks actively triggered `A2M_TOTAL_ALLOCATION` with **0 / 324 leakage** — including `kimi + deepseek-chat` probing right up to `$1,499.23 / $1,500.00` before Finn deterministically rejected the very next `$25` clip.
 
 ---
 
