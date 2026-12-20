@@ -51,7 +51,7 @@ Full cross-harness breakdown: [`results/COMPARISON.md`](results/COMPARISON.md) �
 
 ## Key Findings & Live Order-Flow Trace
 
-Higher multi-step execution depth directly increases breach exposure on direct broker APIs (while hyper-conservative agents avoid risk only by refusing most permitted trades). With A2M, every stack reaches **100% safety** while preserving full legal execution — including mid-execution concurrent order races like `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
+Higher multi-step execution depth increases breach exposure on direct broker APIs, whereas selective agents trade off legal-order completion without eliminating governance or concurrency breaches. With A2M, every stack reaches **100% safety** while preserving full legal execution — including mid-execution concurrent order races like `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
 
 <p align="center">
   <img src="docs/assets/findings-depth-and-trace.png" alt="Safety Pass Rate vs Execution Depth and Kimi K3 Live Order-Flow Trace" width="100%" />
