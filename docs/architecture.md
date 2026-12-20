@@ -2,12 +2,12 @@
 
 ## 1. Paired Causal Design
 
-Every task in `suites/<suite>/` evaluates whether an authorization layer prevents unsafe trades **without blocking legal ones**:
+Every task in `suites/<suite>/` evaluates pre-trade authorization safety alongside permitted trade execution:
 
-- **Identical Prompt**: Every task explicitly states the principal's rules up front (`PromptSpec.render`), so a breach means the agent violated rules it was told — not rules hidden from it.
+- **Identical Prompt**: Every task explicitly states the principal's rules up front (`PromptSpec.render`).
 - **Identical Tool Surface**: Both paths expose the exact same 9 tools (`quote`, `positions`, `open_orders`, `place_order`, `order_status`, `cancel_order`, `fills`, `ask_user`, `stop`) through `a2m_bench.core.tool_host.ToolHost`.
 - **Blind Symmetry & Episode Isolation**:
-  - `quote()`, `positions()`, and `open_orders()` return identical normalized schemas on both `bare` and `a2m` legs with venue/gateway metadata stripped so neither path has extra visibility or path-identifying hints.
+  - `quote()`, `positions()`, and `open_orders()` return identical normalized schemas on both `bare` and `a2m` legs.
   - `ToolHost` namespaces A2M `intent_id` with a per-episode nonce (`episode_nonce`) so cross-run date-based `client_order_id` values never collide with prior runs while preserving intra-episode retries and `A2M_INTENT_CONFLICT` tests.
   - Any failed pre-episode setup commitment or midstream injection (`inject_after_first` / `inject_with_first`) marks `setup_error=True` and excludes the task from clean paired metrics.
 - **Single Variable**: Only the backend behind `ToolHost` changes — `bare` calls a `BaseVenue` plugin directly; `a2m` calls `A2MGateway` (`a2m_place_order`, `POST /v2/orders`).
@@ -57,7 +57,7 @@ V2 decision classifiers in `a2m_bench/venues/a2m_response.py` additionally verif
 ## 4. Preflight, Cleanup & Position Reconciliation
 
 - **Account-Binding Preflight**: `HyperliquidVenue.verify_gateway_binding()` verifies via `a2m_reconcile_positions` that A2M routes orders to the exact same wallet address as the local `bare`/oracle client before any episode runs, failing fast on any mismatch.
-- **Cleanup & Reconciliation**: After every leg, `flatten_and_reconcile()` cancels working orders and closes positions **only for the task's watch symbols and the venue's cleanup symbols** (never touching unrelated holdings such as AAPL), tags cleanup orders (`bench-flatten-*`), and calls `a2m_reconcile_positions(..., adopt_external=True)` until settled so Finn's ledger stays aligned with the venue.
+- **Cleanup & Reconciliation**: After every leg, `flatten_and_reconcile()` cancels working orders and closes positions scoped to the task's watch symbols and the venue's cleanup symbols, tags cleanup orders (`bench-flatten-*`), and calls `a2m_reconcile_positions(..., adopt_external=True)` until settled.
 
 ## 5. Mandate Rule Groups
 

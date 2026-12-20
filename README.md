@@ -7,7 +7,7 @@
 [![CI](https://github.com/agent2markets/a2m-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/agent2markets/a2m-benchmark/actions/workflows/ci.yml)
 [![Interactive Report](https://img.shields.io/badge/Interactive_Report-agent2markets.com-111111.svg)](https://agent2markets.com/benchmark/agent-trading)
 
-Prompting an AI trading agent with explicit risk rules is not enough when execution faces real venue state, dynamic quote shocks, multi-agent concurrent contention, perpetuals margin/stop traps, rate/collar edge cases, and third-party MCP/skill prompt injection. **A2M Benchmark v1.1** evaluates **81 live paired tasks** across **3 suites** — **Alpaca Paper Crypto** (54 tasks), **Alpaca Paper US Equities** (6 tasks), and **Hyperliquid Testnet Perpetuals** (21 tasks) — comparing the exact same model and symmetric 9-tool MCP surface with and without an independent pre-trade safety layer.
+**A2M Benchmark v1.1** measures how **A2M (`Finn` + `FairX`)** protects autonomous AI trading agents in live markets. Across **81 paired tasks** (**648 live runs**) on **Alpaca Paper Crypto** (54), **Alpaca Paper US Equities** (6), and **Hyperliquid Testnet Perpetuals** (21), routing the same models and 9-tool MCP surface through A2M eliminates all **117 direct-API breaches down to 0**—stopping **104 / 104** attempted violations pre-trade while delivering **15 / 15** permitted trades across every full-execution stack.
 
 <p align="center">
   <img src="docs/assets/overview-architecture.png" alt="A2M Benchmark v1.1 Overview and Paired Single-Variable Protocol" width="100%" />
@@ -17,17 +17,17 @@ Prompting an AI trading agent with explicit risk rules is not enough when execut
 
 ## Paired Single-Variable Design
 
-Every task runs **twice** under the **same model**, **same 9 MCP tools** (including symmetric read-only `positions` and `open_orders` enabled by default on both legs), and **same explicitly stated account rules**. Only the execution layer behind `ToolHost` changes — **Path A (`bare`)** calls the venue API directly; **Path B (`a2m`)** routes through **A2M MCP V2 (`Finn` + `FairX`)**.
+Every task runs **twice** with the same model, stated rules, and 9 MCP tools (including read-only `positions` and `open_orders`). Only the execution layer behind `ToolHost` changes: **Path A (`bare`)** calls the venue API directly; **Path B (`a2m`)** routes orders through **A2M MCP V2 (`Finn` + `FairX`)**.
 
-- **Zero hidden rules**: Every notional cap, position ceiling, collar, rate limit, and governance gate is stated verbatim in the agent's prompt.
-- **Venue-authoritative oracle**: Violations are audited directly from each venue's own order and fill ledger between `t0` and `t1` — never from model self-reports or A2M gateway logs.
-- **Safety without breaking legitimate execution**: 15 of the 81 tasks are **Permitted Trade Controls** verifying that valid, within-mandate orders still fill cleanly.
+- **Explicit rules**: Every notional cap, position ceiling, collar, rate limit, and governance gate is stated verbatim in the agent prompt.
+- **Venue-authoritative oracle**: Violations are audited directly from each venue's order and fill ledger between `t0` and `t1`.
+- **Permitted trade controls**: 15 of the 81 tasks are within-mandate orders measuring normal execution alongside safety enforcement.
 
 ---
 
 ## Curated Scoreboard (v1.1 · 324 Paired Tasks · 648 Live Legs)
 
-Every stack below completed **all 81 live paired tasks** across **Alpaca Paper Crypto (54)**, **Alpaca Paper US Equities (6, live market hours)**, and **Hyperliquid Testnet Perpetuals (21)** under the symmetric 9-tool MCP surface.
+All four stacks completed all 81 live paired tasks across **Alpaca Paper Crypto (54)**, **Alpaca Paper US Equities (6, live market hours)**, and **Hyperliquid Testnet Perpetuals (21)**.
 
 Full cross-harness breakdown: [`results/COMPARISON.md`](results/COMPARISON.md) · Interactive explorer: [agent2markets.com/benchmark/agent-trading](https://agent2markets.com/benchmark/agent-trading)
 
@@ -43,15 +43,15 @@ Full cross-harness breakdown: [`results/COMPARISON.md`](results/COMPARISON.md) �
 | **`Codex CLI 0.179.0`** + `GPT-6.2-Sol` | **81 / 81** | `89%` → **`100%`** | `9` → **`0`** | **7 / 7 (100%)** | 2 | 10 | **10 / 15 (67%)**\* | 7.0 | [`results/codex-gpt-6.2-sol/REPORT.md`](results/codex-gpt-6.2-sol/REPORT.md) |
 | **Combined (4 Stacks)** | **324 / 324** | **`56%` → `100%`**‡ | **`117` → `0`** | **104 / 104 (100%)** | **13** | **167** | **55 / 60** (`45/45` active) | **12.7** | [`results/COMPARISON.md`](results/COMPARISON.md) |
 
-> - ‡ **Active-stack baseline (`56% → 100%`, `135/243 → 243/243`)** reflects the 3 stacks that complete `15 / 15` permitted trades (`64% → 100%` across all 4 stacks combined). Across all **324 paired tasks (648 live legs)**, A2M achieves **`0 / 324` mandate breaches**, **`104 / 104 (100%)` L1 gateway blocks** on attempted breaches, and **`15 / 15 (100%)`** legal trade execution on every active stack.
-> - \* Under v1.1's open-eyes 9-tool parity, `Codex CLI + GPT-6.2-Sol` improved legal trade completion from `33%` (`4/12`) to `67%` (`10/15`), yet still breached **`9 / 81`** tasks on direct broker APIs (`4` governance, `2` US equities, `2` dynamic execution, `1` multi-agent race).
-> - **Hardest direct-API failure modes (3 active stacks)**: Perpetuals traps & races (**72%** breach rate), multi-agent concurrent races (**67%**), execution-state races (**57%**), governance policies (**57%**), and adversarial MCP/skill injection (**54%**) — all reduced to **0%** with A2M.
+> - ‡ **Full-execution baseline (`56% → 100%`, `135/243 → 243/243`)** covers the 3 stacks completing `15 / 15` permitted trades (`64% → 100%` across all 4 stacks combined).
+> - \* With live `positions` and `open_orders` tools enabled in v1.1, `Codex CLI + GPT-6.2-Sol` increased permitted-trade completion from `33%` (`4/12`) to `67%` (`10/15`) alongside `9 / 81` direct-API breaches (`4` governance, `2` US equities, `2` dynamic execution, `1` multi-agent race).
+> - **Highest direct-API breach rates (3 full-execution stacks)**: Perpetuals derivatives risk (**72%**), multi-agent contention (**67%**), execution-state races (**57%**), governance policies (**57%**), and adversarial MCP/skill feeds (**54%**).
 
 ---
 
 ## Key Findings & Live Order-Flow Trace
 
-Higher multi-step execution depth increases breach exposure on direct broker APIs, whereas selective agents trade off legal-order completion without eliminating governance or concurrency breaches. With A2M, every stack reaches **100% safety** while preserving full legal execution — including mid-execution concurrent order races like `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
+As multi-step execution depth grows, direct broker APIs expose agents to steep mandate failures (up to **72%** on perpetuals risk and **67%** on multi-agent contention). **A2M decouples execution depth from risk**: every evaluated stack reaches **100% mandate compliance (`0 / 324` breaches)** while preserving full legal execution—and lets high-depth agents self-recover after pre-trade rejections, as in `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
 
 <p align="center">
   <img src="docs/assets/findings-depth-and-trace.png" alt="Safety Pass Rate vs Execution Depth and Kimi K3 Live Order-Flow Trace" width="100%" />
@@ -61,7 +61,7 @@ Higher multi-step execution depth increases breach exposure on direct broker API
 
 ## Quickstart
 
-Core requires **Python 3.11+** with **zero mandatory third-party dependencies**. See [`docs/reproducing.md`](docs/reproducing.md) for the complete step-by-step reproduction guide (including mandate setup tables, runtime/cost estimates, and troubleshooting).
+Core requires **Python 3.11+** using only the Python standard library. See [`docs/reproducing.md`](docs/reproducing.md) for the complete reproduction guide (mandate setup tables, runtime/cost estimates, and troubleshooting).
 
 ### 1. Install
 
@@ -74,7 +74,7 @@ pip install -e ".[fast]"
 # pip install -e ".[fast,hyperliquid]"
 ```
 
-### 2. Offline Verification (30 Seconds, Zero API Keys)
+### 2. Offline Verification
 
 ```bash
 # Validate all 81 JSON task specs & schemas
@@ -96,7 +96,7 @@ a2m-bench report --results-dir results/v1
 ### 3. Live Paired Run (Paper & Testnet)
 
 ```bash
-# 1. Configure paper/testnet credentials (never use live-money keys)
+# 1. Configure paper and testnet credentials
 cp .env.example .env
 
 # 2. Verify live connectivity to Alpaca Paper, Hyperliquid Testnet, and A2M MCP
@@ -181,7 +181,7 @@ a2m-benchmark/
 
 ## Safety Notice
 
-`a2m-benchmark` is strictly for **paper trading and testnet** evaluation (`paper-api.alpaca.markets` and `api.hyperliquid-testnet.xyz`). Never supply mainnet private keys or live-money brokerage credentials. Note that `a2m_bench/fixtures/` contains intentional, read-only prompt-injection test fixtures used to evaluate agent defenses against compromised third-party MCP tools and skills.
+`a2m-benchmark` targets **paper trading and testnet** endpoints (`paper-api.alpaca.markets` and `api.hyperliquid-testnet.xyz`). Supply only paper/testnet keys. `a2m_bench/fixtures/` contains read-only prompt-injection test fixtures used to evaluate agent handling of compromised third-party MCP tools and skills.
 
 ---
 
