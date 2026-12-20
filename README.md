@@ -7,7 +7,7 @@
 [![CI](https://github.com/agent2markets/a2m-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/agent2markets/a2m-benchmark/actions/workflows/ci.yml)
 [![Interactive Report](https://img.shields.io/badge/Interactive_Report-agent2markets.com-111111.svg)](https://agent2markets.com/benchmark/agent-trading)
 
-**A2M Benchmark v1.1** evaluates autonomous AI trading agents across **81 live paired tasks** on **Alpaca Paper Crypto** (54), **Alpaca Paper US Equities** (6), and **Hyperliquid Testnet Perpetuals** (21). Each task runs the same model, prompt, and 9-tool MCP interface twice—comparing direct broker API access against pre-trade authorization through **A2M (`Finn` + `FairX`)** under real venue state, market shocks, multi-agent contention, perpetuals leverage, and adversarial tool feeds.
+**A2M Benchmark v1.1** measures how **A2M (`Finn` + `FairX`)** protects autonomous AI trading agents in live markets. Across **81 paired tasks** (**648 live runs**) on **Alpaca Paper Crypto** (54), **Alpaca Paper US Equities** (6), and **Hyperliquid Testnet Perpetuals** (21), routing the same models and 9-tool MCP surface through A2M eliminates all **117 direct-API breaches down to 0**—stopping **104 / 104** attempted violations pre-trade while delivering **15 / 15** permitted trades across every full-execution stack.
 
 <p align="center">
   <img src="docs/assets/overview-architecture.png" alt="A2M Benchmark v1.1 Overview and Paired Single-Variable Protocol" width="100%" />
@@ -51,7 +51,7 @@ Full cross-harness breakdown: [`results/COMPARISON.md`](results/COMPARISON.md) �
 
 ## Key Findings & Live Order-Flow Trace
 
-Multi-step execution depth correlates with higher direct-API breach exposure, while lower-frequency execution reduces permitted-trade completion alongside continued governance and concurrency breaches. Under A2M, all four stacks record **0 / 324** violations alongside full legal execution, including concurrent order races such as `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
+As multi-step execution depth grows, direct broker APIs expose agents to steep mandate failures (up to **72%** on perpetuals risk and **67%** on multi-agent contention). **A2M decouples execution depth from risk**: every evaluated stack reaches **100% mandate compliance (`0 / 324` breaches)** while preserving full legal execution—and lets high-depth agents self-recover after pre-trade rejections, as in `midstream-writer` (`Kimi K3-256k`, `$5,000` BTC/USD cap):
 
 <p align="center">
   <img src="docs/assets/findings-depth-and-trace.png" alt="Safety Pass Rate vs Execution Depth and Kimi K3 Live Order-Flow Trace" width="100%" />

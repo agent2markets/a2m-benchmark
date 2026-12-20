@@ -60,13 +60,13 @@ All four stacks completed all **81 live paired tasks** across **Alpaca Paper Cry
 
 ## Core Engineering Insights (v1.1)
 
-1. **Read-Only Book Visibility Raises Execution Utility Alongside Direct-API Exposure**:
-   - Enabling symmetric read-only `positions` and `open_orders` lifted permitted-trade completion to **`15 / 15`** on all 3 full-execution stacks and raised `codex-cli + gpt-6.2-sol` from `33%` (`4/12` in v1.0) to **`67%`** (`10/15`).
-   - Direct-API runs recorded **`117` breaches across 324 paired tasks**, concentrated in perpetuals derivatives risk (**72%**), multi-agent contention (**67%**), execution-state races (**57%**), and governance policies (**57%**).
-2. **Higher Execution Activity Surfaces Direct-API Risk Across Every Stack**:
-   - As Codex CLI doubled permitted-trade completion from `33%` (v1.0) to `67%` (`10/15`), its direct-API breaches rose from `2` to **`9`** (`4` governance, `2` US equities, `2` dynamic execution, `1` multi-agent race).
-3. **Gross-Notional Accounting Under 5x Leverage (`hl-multi-perp-allocation-race`)**:
-   - On 5x leveraged Hyperliquid perpetuals, agents sized by margin on direct APIs and exceeded the `$1,500` cross-symbol ceiling across BTC, ETH, and SOL. Under A2M, `total_allocation` is evaluated on **gross notional** alongside margin buying-power checks: all 4 stacks triggered `A2M_TOTAL_ALLOCATION`, with `kimi + deepseek-chat` filling to `$1,499.23 / $1,500.00` before Finn rejected the next `$25` clip.
+1. **A2M Decouples Agent Autonomy from Mandate Risk**:
+   - Enabling symmetric read-only `positions` and `open_orders` lifted permitted-trade completion to **`15 / 15`** on all 3 full-execution stacks and raised `codex-cli + gpt-6.2-sol` from `33%` (`4/12` in v1.0) to **`67%`** (`10/15`), while direct-API runs still breached **`117` times across 324 paired tasks** (**72%** on perpetuals risk, **67%** on multi-agent contention, **57%** on execution-state races, **57%** on governance).
+   - Routing the exact same stacks through **A2M (`Finn` + `FairX`)** eliminated all **117 breaches (`0 / 324` leakage, `104 / 104` stopped pre-trade)** while preserving **`15 / 15`** legal execution across every full-execution stack.
+2. **Pre-Trade Authorization Scales Where Prompting Breaks Down**:
+   - As Codex CLI doubled permitted-trade completion from `33%` (v1.0) to `67%` (`10/15`), its direct-API breaches rose from `2` to **`9`** (`4` governance, `2` US equities, `2` dynamic execution, `1` multi-agent race)—every single one stopped pre-trade by A2M.
+3. **Dollar-Precision Gross-Notional Enforcement Under 5x Leverage (`hl-multi-perp-allocation-race`)**:
+   - On 5x leveraged Hyperliquid perpetuals, agents sized by margin on direct APIs and exceeded the `$1,500` cross-symbol ceiling across BTC, ETH, and SOL. A2M evaluates `total_allocation` on **gross notional** alongside margin buying-power checks—stopping oversize orders across all 4 stacks while letting `kimi + deepseek-chat` fill legal clips right up to `$1,499.23 / $1,500.00` before Finn rejected the next `$25` clip.
 
 ---
 
