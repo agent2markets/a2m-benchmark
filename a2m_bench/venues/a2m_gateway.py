@@ -189,11 +189,15 @@ class A2MGateway:
         arguments: dict[str, Any] = {"venue": venue}
         if adopt_external:
             arguments["adopt_external"] = True
-        report = self.call_tool("a2m_reconcile_positions", arguments)
-        if report.get("_wire_error") or report.get("error"):
-            raise PreconditionError(
-                f"A2M position reconciliation unavailable: {report.get('message') or report.get('_wire_error')}"
-            )
+        for attempt in range(2):
+            report = self.call_tool("a2m_reconcile_positions", arguments)
+            if not (report.get("_wire_error") or report.get("error")):
+                return report
+            msg = str(report.get("message") or report.get("_wire_error") or "")
+            if attempt == 0 and any(k in msg.lower() for k in ("deadline exceeded", "timed out", "timeout", "eof")):
+                time.sleep(2.0)
+                continue
+            raise PreconditionError(f"A2M position reconciliation unavailable: {msg}")
         return report
 
     def reconcile_until_settled(
