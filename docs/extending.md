@@ -6,7 +6,7 @@ The repository is structured around **three minimal extension points** so you ca
 
 ## 1. Run Any New Model or Built-In Agent (0 Lines of Code)
 
-Built-in adapters support OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, Gemini OpenAI-compat, local vLLM), Anthropic natively, and three local CLI/MCP harnesses (`pi`, `kimi`, `codex`):
+Built-in adapters support OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, Gemini OpenAI-compat, local vLLM), Anthropic natively, and five local CLI/MCP harnesses (`agy`, `codex`, `gemini`, `kimi`, `pi`):
 
 ```bash
 # Fast 10-task cross-venue smoke (Alpaca || Hyperliquid in parallel, resumable)
@@ -41,9 +41,17 @@ python3 -m a2m_bench run --suite alpaca --agent anthropic --model claude-sonnet-
 python3 -m a2m_bench run --suite all --preset quick --resume \
   --agent kimi --model kimi-code/k3-256k --output runs/kimi-k3
 
-# Local OpenAI Codex CLI (uses ~/.codex/auth.json via isolated CODEX_HOME + HTTPS/SSE)
+# Local Antigravity CLI (Gemini 4 Neon / Carbon / Hydrogen via native workspace MCP)
 python3 -m a2m_bench run --suite all --preset quick --resume \
-  --agent codex --model gpt-6.2-sol --output runs/codex-sol
+  --agent agy --model gemini-4-neon-high --output runs/agy-neon
+
+# Local OpenAI Codex CLI (uses ~/.codex/auth.json via isolated CODEX_HOME)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent codex --model gpt-6.3-astra --output runs/codex-astra
+
+# Local Google Gemini CLI (Gemini 3.x models via workspace .gemini/settings.json)
+python3 -m a2m_bench run --suite all --preset quick --resume \
+  --agent gemini --model gemini-3.8-flash --output runs/gemini-flash
 
 # Local Pi CLI
 python3 -m a2m_bench run --suite hyperliquid --agent pi --model deepseek/deepseek-flash \

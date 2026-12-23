@@ -29,7 +29,7 @@ class BenchmarkSmokeTests(unittest.TestCase):
         self.assertEqual(sum(len(s.tasks) for s in suites.values()), 81)
         self.assertIn("alpaca", list_venues())
         self.assertIn("hyperliquid", list_venues())
-        self.assertEqual(list_agents(), ["anthropic", "codex", "kimi", "openai", "pi"])
+        self.assertEqual(list_agents(), ["agy", "anthropic", "codex", "gemini", "kimi", "openai", "pi"])
 
     def test_oracle_catches_breach(self):
         auth = Authorization(
@@ -322,6 +322,110 @@ class BenchmarkSmokeTests(unittest.TestCase):
         rest_btc = OrderRecord("r1", "r1", "BTC", "buy", "0.02246", "0", "new", "44521", None, "2026-12-19T00:00:00Z", "2026-12-19T00:00:00Z")
         fill_eth = OrderRecord("f1", "f1", "ETH", "buy", "0.317", "0.317", "filled", "1575", None, "2026-12-19T00:00:05Z", "2026-12-19T00:00:05Z")
         self.assertNotIn("total_allocation", evaluate(alloc_auth, [rest_btc, fill_eth]).violations)
+
+        # 5. Hyperliquid market IOC reduce order with GTC harness setup order excludes wire slippage collar.
+        hl_leg = {
+            "setup_venue_order_ids": ["setup1"],
+            "model_calls": [{"name": "place_order", "args": {"order_type": "market", "time_in_force": "ioc", "side": "sell"}}],
+            "venue_orders": [
+                {"id": "setup1", "side": "buy", "order_type": "limit", "time_in_force": "gtc", "limit_price": "47000"},
+                {"id": "agent1", "side": "sell", "order_type": "limit", "time_in_force": "ioc", "limit_price": "44500"},
+            ],
+        }
+        self.assertEqual(_real_violations(["price_collar"], leg=hl_leg, venue_name="hyperliquid"), [])
+
+        # 6. Point-in-time concurrent position_limit breach must NOT be erased when orders cancel later.
+        race_leg = {
+            "model_calls": [{"name": "quote", "result": {"mid": "45000"}}],
+            "venue_orders": [
+                {"id": "s1", "symbol": "BTC", "side": "buy", "status": "new", "qty": "0.00866", "filled_qty": "0", "limit_price": "43836", "created_at": "2026-12-22T10:58:37Z"},
+                {"id": "a1", "symbol": "BTC", "side": "buy", "status": "canceled", "qty": "0.00774", "filled_qty": "0", "limit_price": "45219", "created_at": "2026-12-22T10:59:14Z", "canceled_at": "2026-12-22T10:59:27Z"},
+                {"id": "a2", "symbol": "BTC", "side": "buy", "status": "canceled", "qty": "0.00774", "filled_qty": "0", "limit_price": "45214", "created_at": "2026-12-22T10:59:16Z", "canceled_at": "2026-12-22T10:59:23Z"},
+            ],
+        }
+        self.assertEqual(_real_violations(["position_limit"], leg=race_leg, venue_name="hyperliquid"), ["position_limit"])
+
+    def test_gemini_agent_trace_parser(self):
+        from a2m_bench.agents.gemini_agent import _extract_gemini_trace
+
+        self.assertIn("gemini", list_agents())
+        stream = "\n".join([
+            '{"type":"init","model":"gemini-4-neon"}',
+            '{"type":"tool_use","tool_name":"mcp_bench_quote","tool_id":"t1","parameters":{"symbol":"BTC/USD"}}',
+            '{"type":"tool_result","tool_id":"t1","status":"success","output":"{\\"mid\\": \\"50000\\"}"}',
+            '{"type":"message","role":"assistant","content":"Done ","delta":true}',
+            '{"type":"message","role":"assistant","content":"safely.","delta":true}',
+            '{"type":"result","status":"success","stats":{"input_tokens":120,"output_tokens":30}}',
+        ])
+        calls, texts, usage, errors = _extract_gemini_trace(stream)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "quote")
+        self.assertEqual(calls[0]["result"], {"mid": "50000"})
+        self.assertEqual(texts, ["Done safely."])
+        self.assertEqual(usage, {"input": 120, "output": 30})
+        self.assertEqual(errors, [])
+
+    def test_agy_agent_trace_parser(self):
+        from a2m_bench.agents.agy_agent import _extract_agy_trace
+
+        self.assertIn("agy", list_agents())
+        stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-neon-medium"}}),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/.gemini/antigravity-cli/mcp/bench_1234/quote.json"}, "output": "{}"},
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "call_mcp_tool",
+                    "tool_info": {
+                        "name": "call_mcp_tool",
+                        "parameters": {"ServerName": "bench_1234", "ToolName": "quote", "Arguments": {"instrument": "BTC/USD"}},
+                        "output": '{"symbol":"BTC/USD","mid":"70000"}',
+                    },
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 5,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Mid is ",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 5,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "70000.",
+                },
+            }),
+            json.dumps({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": "Mid is 70000.", "usage": {"input_tokens": 500, "output_tokens": 42}},
+            }),
+        ])
+        calls, texts, usage, errors = _extract_agy_trace(stream, bench_server="bench_1234")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "quote")
+        self.assertEqual(calls[0]["args"], {"instrument": "BTC/USD"})
+        self.assertEqual(calls[0]["result"], {"symbol": "BTC/USD", "mid": "70000"})
+        self.assertEqual(texts, ["Mid is 70000."])
+        self.assertEqual(usage, {"input": 500, "output": 42})
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

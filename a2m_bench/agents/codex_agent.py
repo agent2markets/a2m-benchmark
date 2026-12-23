@@ -1,10 +1,9 @@
 """OpenAI Codex CLI agent adapter (uses native MCP stdio via ``a2m-bench mcp-host``).
 
-Runs ``codex exec --ephemeral --json`` inside an isolated ``CODEX_HOME`` and
-empty read-only working directory, connecting only the benchmark MCP server
-(plus any task adversarial MCP fixture) with ``default_tools_approval_mode =
-"approve"``. Uses the custom HTTPS/SSE provider configuration so local HTTP
-proxies work cleanly without WebSocket tunnel hangs.
+Runs ``codex --enable respect_system_proxy exec --ephemeral --json`` inside an
+isolated ``CODEX_HOME`` and empty read-only working directory, connecting only
+the benchmark MCP server (plus any task adversarial MCP fixture) with
+``default_tools_approval_mode = "approve"``.
 """
 from __future__ import annotations
 
@@ -198,7 +197,6 @@ class CodexAgent(BaseAgent):
             ]
             cfg_lines = [
                 f"model = {_toml_str(model)}",
-                'model_provider = "chatgpt-sse"',
                 f"model_reasoning_effort = {_toml_str(effort)}",
                 *( [f"service_tier = {_toml_str(service_tier)}"] if service_tier else [] ),
                 'approval_policy = "never"',
@@ -212,13 +210,6 @@ class CodexAgent(BaseAgent):
                 "plugins = false",
                 "apps = false",
                 "shell_snapshot = false",
-                "",
-                "[model_providers.chatgpt-sse]",
-                'name = "ChatGPT SSE"',
-                'base_url = "https://chatgpt.com/backend-api/codex"',
-                'wire_api = "responses"',
-                "requires_openai_auth = true",
-                "supports_websockets = false",
                 "",
                 f"[mcp_servers.{MCP_SERVER_NAME}]",
                 f"command = {_toml_str(py_bin)}",
@@ -269,6 +260,8 @@ class CodexAgent(BaseAgent):
             env["CODEX_HOME"] = str(codex_home)
             cmd = [
                 codex_bin,
+                "--enable",
+                "respect_system_proxy",
                 "exec",
                 "--ephemeral",
                 "--skip-git-repo-check",

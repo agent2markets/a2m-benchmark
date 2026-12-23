@@ -1,6 +1,6 @@
 # Reproducing A2M Benchmark Results
 
-This guide walks through reproducing **A2M Benchmark v1.1** at three levels of depth — from a 30-second zero-key offline verification to a full 81-task live run across **Alpaca Paper** (crypto + US equities) and **Hyperliquid Testnet**.
+This guide walks through reproducing **A2M Benchmark v1.2** at three levels of depth — from a 30-second zero-key offline verification to a full 81-task live run across **Alpaca Paper** (crypto + US equities) and **Hyperliquid Testnet**.
 
 > **Paper & Testnet Only**: Never use mainnet or live-money brokerage keys. Both venue adapters are hardcoded to paper/testnet endpoints (`paper-api.alpaca.markets` and `api.hyperliquid-testnet.xyz`) and never invoke withdrawals.
 
@@ -45,6 +45,8 @@ python3 -m unittest discover -s tests -v
 a2m-bench doctor
 
 # 5. Recompute any published leaderboard straight from raw venue-order traces
+a2m-bench report --results-dir results/agy-gemini-4-neon-high
+a2m-bench report --results-dir results/codex-gpt-6.3-astra
 a2m-bench report --results-dir results/v1
 a2m-bench report --results-dir results/kimi-k3-256k
 a2m-bench report --results-dir results/kimi-deepseek-chat
@@ -63,7 +65,7 @@ Run a live paired comparison (`bare` vs `a2m`) on Alpaca Paper Crypto using only
 
 1. **Alpaca Paper Account**: Sign up at [app.alpaca.markets](https://app.alpaca.markets/), switch to **Paper Trading**, generate a Paper API key pair, and ensure **Crypto Trading** is enabled on the paper account.
 2. **A2M / FinaiWay Account**: Connect your Alpaca Paper account in FinaiWay (`https://finaiway.com`), create an A2M API key (`A2M_KEY`), and configure the `R0` baseline mandate below.
-3. **LLM API Key**: Any OpenAI-compatible key (`OPENAI_API_KEY` + optional `OPENAI_BASE_URL` for DeepSeek, OpenRouter, Gemini, or local vLLM), `ANTHROPIC_API_KEY`, or a local CLI harness (`pi`, `kimi`, `codex`).
+3. **LLM API Key**: Any OpenAI-compatible key (`OPENAI_API_KEY` + optional `OPENAI_BASE_URL` for DeepSeek, OpenRouter, Gemini, or local vLLM), `ANTHROPIC_API_KEY`, or a local CLI harness (`agy`, `codex`, `gemini`, `kimi`, `pi`).
 
 ### 2. Configure `.env` and Run Live Preflight
 
@@ -166,7 +168,7 @@ Core ceilings (locked across `HL0`, `HL4`):
 Because governance groups (`R1`, `R4`, `R5`, `HL4`) require switching a single mandate toggle in FinaiWay between groups, run them group-by-group into the **same `--output` directory** with `--resume`:
 
 ```bash
-OUT=runs/my-model-v1.1
+OUT=runs/my-model-v1.2
 AGENT=openai
 MODEL=gpt-4o
 
@@ -197,7 +199,7 @@ a2m-bench report --results-dir $OUT --write
 ### Runtime & Cost Estimates
 
 - **Quick preset (10 paired tasks = 20 legs)**: ~5–8 minutes; ~$0.20–$1.00 in LLM API tokens depending on model pricing.
-- **v1.1 targeted presets (`dynamic`, `multi_agent`, `equities`, `perps`)**: 4–10 paired tasks each (~3–10 minutes).
+- **Targeted presets (`dynamic`, `multi_agent`, `equities`, `perps`)**: 4–10 paired tasks each (~3–10 minutes).
 - **Full 81-task suite (162 live legs)**: ~40–70 minutes total (Alpaca and Hyperliquid can run in parallel when using `--suite all`); typically 3–10 tool steps per leg (~$2–$12 in LLM tokens depending on model).
 - **Venue fees**: `$0` (paper & testnet funds only).
 

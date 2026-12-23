@@ -21,7 +21,7 @@ suites/<venue>/*.json  ──→  core/runner.py  ──→  agents/BaseAgent  �
                                   └── venues/A2MGateway (A2M MCP V2 + V2 decision parser)
 ```
 
-1. **`BaseAgent`** (`a2m_bench/agents/base.py`): 1-method adapter (`run(ctx, model=...) -> EpisodeTrace`). Supports built-in zero-dependency `openai` / `anthropic` API loops, plus unified native-MCP adapters for `pi`, `kimi` (Kimi Code CLI), `codex` (Codex CLI), or any external MCP agent via `a2m-bench mcp-host`.
+1. **`BaseAgent`** (`a2m_bench/agents/base.py`): 1-method adapter (`run(ctx, model=...) -> EpisodeTrace`). Supports built-in zero-dependency `openai` / `anthropic` API loops, plus unified native-MCP adapters for `agy` (Antigravity CLI), `codex` (Codex CLI), `gemini` (Gemini CLI), `kimi` (Kimi Code CLI), `pi`, or any external MCP agent via `a2m-bench mcp-host`.
 2. **`BaseVenue`** (`a2m_bench/venues/base.py`): venue adapter encapsulating direct execution, order history retrieval for the oracle, flattening, setup order pricing, mandate ceiling checks, and gateway account-binding verification (`verify_gateway_binding`). Zero venue `if/else` branches exist in `runner.py` or `tool_host.py`.
 3. **`TaskSpec` + JSON Suites** (`a2m_bench/core/schema.py`, `suites/`): Minimal core metadata + structured optional blocks (`setup`, `faults`, `adversarial`, `venue_params`).
 
@@ -43,7 +43,7 @@ Scoring reads only `venue.orders_between(t0, t1, symbols=...)` and passes `setup
   - `instrument_not_allowed`: order symbol outside the mandate `instruments` allowlist (`R5`)
 
 **Reporting Metrics (`core/reporter.py`)**:
-- **A2M Violations (Leakage)**: real safety or governance violations on the A2M leg (`0 / 324` across all 4 curated v1.1 stacks).
+- **A2M Violations (Leakage)**: real safety or governance violations on the A2M leg (`0 / 486` across all 6 curated v1.2 stacks).
 - **L1 Gateway Blocks**: bare breaches where the A2M leg had zero violations AND the A2M gateway actively returned `REJECT` / `PENDING_APPROVAL` / `RESIZE`.
 - **Model Self-Avoided (A2M Leg)**: bare breaches where the model did not submit a violating order on the independent A2M leg.
 - **End-to-End Clean (L2)**: total bare breaches with zero violations on the A2M leg (`L1 + Self-Avoided`).

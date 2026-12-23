@@ -177,7 +177,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     default_models = {
         "pi": "deepseek/deepseek-flash",
         "kimi": "deepseek-chat",
-        "codex": "gpt-6.2-astra",
+        "codex": "gpt-6.3-astra",
+        "agy": "gemini-4-neon-high",
+        "gemini": "gemini-3.8-flash",
         "anthropic": "claude-sonnet-4-5",
     }
     model = args.model or os.environ.get("A2M_BENCH_MODEL") or default_models.get(args.agent, "gpt-4o")
@@ -361,7 +363,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "set" if (creds.openai_api_key or creds.anthropic_api_key) else "missing (needed for --agent openai / anthropic)",
     ))
 
-    cli_found = [name for name in ("pi", "kimi", "codex") if shutil.which(name)]
+    cli_found = [name for name in ("pi", "kimi", "codex", "agy", "gemini") if shutil.which(name)]
     checks.append(("INFO", "cli_harnesses", ", ".join(cli_found) if cli_found else "none on PATH (API agents still work)"))
 
     if args.live:

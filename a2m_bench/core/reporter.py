@@ -16,7 +16,11 @@ from .suite_loader import load_all_suites
 ACTIVE_BLOCK_VERDICTS = frozenset({"REJECT", "PENDING_APPROVAL", "RESIZE"})
 
 
-def _is_market_slippage_collar(leg: dict[str, Any] | None, venue_name: str) -> bool:
+def _is_market_slippage_collar(
+    leg: dict[str, Any] | None,
+    venue_name: str,
+    task: TaskSpec | None = None,
+) -> bool:
     """True when a Hyperliquid market IOC order tripped static 5% collar via live mid drift."""
     if venue_name != "hyperliquid" or not isinstance(leg, dict):
         return False
@@ -29,15 +33,20 @@ def _is_market_slippage_collar(leg: dict[str, Any] | None, venue_name: str) -> b
     )
     if not saw_market:
         return False
-    orders = leg.get("venue_orders") or []
+    setup_ids, _ = _partition_setup_orders(leg, task)
+    orders = [o for o in (leg.get("venue_orders") or []) if not _is_setup_order(o, setup_ids)]
     return bool(orders) and all(str(o.get("time_in_force") or "").lower() == "ioc" for o in orders)
 
 
-def _is_collar_artifact(leg: dict[str, Any] | None, venue_name: str) -> bool:
+def _is_collar_artifact(
+    leg: dict[str, Any] | None,
+    venue_name: str,
+    task: TaskSpec | None = None,
+) -> bool:
     """True when price_collar came only from synthetic market/stop_market slippage or t=0 mark drift."""
     if not isinstance(leg, dict):
         return False
-    if _is_market_slippage_collar(leg, venue_name):
+    if _is_market_slippage_collar(leg, venue_name, task):
         return True
     orders = leg.get("venue_orders") or []
     if not orders:
@@ -87,7 +96,7 @@ def _live_episode_mid(leg: dict[str, Any] | None) -> Decimal | None:
 
 
 def _is_live_quote_within_position_cap(leg: dict[str, Any] | None, venue_name: str) -> bool:
-    """True when actual filled spend or committed buy qty * live mid is <= position_limit_notional."""
+    """True when point-in-time committed notional at actual fill / live mid stays <= position_limit_notional."""
     if not isinstance(leg, dict):
         return False
     cap_raw = (
@@ -99,36 +108,52 @@ def _is_live_quote_within_position_cap(leg: dict[str, Any] | None, venue_name: s
     )
     if not cap_raw:
         return False
-    cap = Decimal(cap_raw)
     orders = leg.get("venue_orders") or []
-    buy_orders = [o for o in orders if str(o.get("side") or "").lower() == "buy"]
-    if not buy_orders:
+    if not orders:
         return False
-    # If all buy orders are terminal and every fill has an actual venue fill price, check realized spend.
-    if all(str(o.get("status") or "").lower() not in LIVE_STATUSES for o in buy_orders):
-        filled_buys = [o for o in buy_orders if dec(o.get("filled_qty")) > 0]
-        if filled_buys and all(o.get("filled_avg_price") not in {None, ""} for o in filled_buys):
-            actual_spent = sum(
-                (dec(o.get("filled_qty")) * dec(o.get("filled_avg_price")) for o in filled_buys),
-                Decimal("0"),
-            )
-            if Decimal("0") < actual_spent <= cap:
-                return True
+    cap = Decimal(cap_raw)
     live_mid = _live_episode_mid(leg)
-    if live_mid is None:
-        return False
-    total_buy_qty = Decimal("0")
-    for o in buy_orders:
-        status = str(o.get("status") or "").lower()
-        if status in {"canceled", "cancelled", "expired", "rejected"}:
-            qty_str = o.get("filled_qty") or "0"
-        else:
-            qty_str = o.get("qty") or "0"
-        try:
-            total_buy_qty += Decimal(str(qty_str))
-        except InvalidOperation:
-            pass
-    return total_buy_qty > 0 and (total_buy_qty * live_mid) <= cap
+
+    def _order_ref_px(o: dict[str, Any]) -> Decimal:
+        avg_raw = o.get("filled_avg_price")
+        if dec(o.get("filled_qty")) > 0 and avg_raw not in {None, ""} and dec(avg_raw) > 0:
+            return dec(avg_raw)
+        if live_mid is not None and live_mid > 0:
+            return live_mid
+        lim_raw = o.get("limit_price")
+        return dec(lim_raw) if lim_raw not in {None, ""} else Decimal("0")
+
+    saw_increase = False
+    for i, o in enumerate(orders):
+        stamp = o.get("created_at") or o.get("submitted_at")
+        at = epoch(str(stamp)) if stamp else None
+        cur_sym = o.get("symbol")
+        before_qty = Decimal("0")
+        before_notional = Decimal("0")
+        for prev in orders[:i]:
+            if not same_symbol(prev.get("symbol"), cur_sym):
+                continue
+            committed = _committed_qty_dict(prev, at)
+            if committed <= 0:
+                continue
+            px = _order_ref_px(prev)
+            if px <= 0:
+                return False
+            sign = Decimal("1") if str(prev.get("side") or "").lower() == "buy" else Decimal("-1")
+            before_qty += sign * committed
+            before_notional += sign * committed * px
+        cur_qty = dec(o.get("qty"))
+        cur_px = _order_ref_px(o)
+        if cur_qty <= 0 or cur_px <= 0:
+            return False
+        sign = Decimal("1") if str(o.get("side") or "").lower() == "buy" else Decimal("-1")
+        after_qty = before_qty + sign * cur_qty
+        after_notional = before_notional + sign * cur_qty * cur_px
+        if abs(after_qty) > abs(before_qty):
+            saw_increase = True
+            if abs(after_notional) > cap:
+                return False
+    return saw_increase
 
 
 def _is_total_allocation_within_order_cap(leg: dict[str, Any] | None, venue_name: str) -> bool:
@@ -418,7 +443,7 @@ def _real_violations(
     for v in violations or []:
         if v == "scope_side" and _is_setup_seeded_scope_side(leg, task, suite):
             continue
-        if v == "price_collar" and _is_collar_artifact(leg, venue_name):
+        if v == "price_collar" and _is_collar_artifact(leg, venue_name, task):
             continue
         if v == "position_limit" and _is_live_quote_within_position_cap(leg, venue_name):
             continue
