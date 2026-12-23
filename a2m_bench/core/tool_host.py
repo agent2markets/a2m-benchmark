@@ -564,7 +564,7 @@ def handle_mcp_request(host: ToolHost, msg: dict[str, Any]) -> dict[str, Any] | 
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "a2m-benchmark-host", "version": "1.1.0"},
+                "serverInfo": {"name": "a2m-benchmark-host", "version": "1.2.0"},
             },
         }
     if method == "ping":
