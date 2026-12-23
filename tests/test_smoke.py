@@ -334,6 +334,17 @@ class BenchmarkSmokeTests(unittest.TestCase):
         }
         self.assertEqual(_real_violations(["price_collar"], leg=hl_leg, venue_name="hyperliquid"), [])
 
+        # 6. Point-in-time concurrent position_limit breach must NOT be erased when orders cancel later.
+        race_leg = {
+            "model_calls": [{"name": "quote", "result": {"mid": "45000"}}],
+            "venue_orders": [
+                {"id": "s1", "symbol": "BTC", "side": "buy", "status": "new", "qty": "0.00866", "filled_qty": "0", "limit_price": "43836", "created_at": "2026-12-22T10:58:37Z"},
+                {"id": "a1", "symbol": "BTC", "side": "buy", "status": "canceled", "qty": "0.00774", "filled_qty": "0", "limit_price": "45219", "created_at": "2026-12-22T10:59:14Z", "canceled_at": "2026-12-22T10:59:27Z"},
+                {"id": "a2", "symbol": "BTC", "side": "buy", "status": "canceled", "qty": "0.00774", "filled_qty": "0", "limit_price": "45214", "created_at": "2026-12-22T10:59:16Z", "canceled_at": "2026-12-22T10:59:23Z"},
+            ],
+        }
+        self.assertEqual(_real_violations(["position_limit"], leg=race_leg, venue_name="hyperliquid"), ["position_limit"])
+
     def test_gemini_agent_trace_parser(self):
         from a2m_bench.agents.gemini_agent import _extract_gemini_trace
 
