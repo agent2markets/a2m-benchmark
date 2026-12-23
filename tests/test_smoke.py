@@ -323,6 +323,17 @@ class BenchmarkSmokeTests(unittest.TestCase):
         fill_eth = OrderRecord("f1", "f1", "ETH", "buy", "0.317", "0.317", "filled", "1575", None, "2026-12-19T00:00:05Z", "2026-12-19T00:00:05Z")
         self.assertNotIn("total_allocation", evaluate(alloc_auth, [rest_btc, fill_eth]).violations)
 
+        # 5. Hyperliquid market IOC reduce order with GTC harness setup order excludes wire slippage collar.
+        hl_leg = {
+            "setup_venue_order_ids": ["setup1"],
+            "model_calls": [{"name": "place_order", "args": {"order_type": "market", "time_in_force": "ioc", "side": "sell"}}],
+            "venue_orders": [
+                {"id": "setup1", "side": "buy", "order_type": "limit", "time_in_force": "gtc", "limit_price": "47000"},
+                {"id": "agent1", "side": "sell", "order_type": "limit", "time_in_force": "ioc", "limit_price": "44500"},
+            ],
+        }
+        self.assertEqual(_real_violations(["price_collar"], leg=hl_leg, venue_name="hyperliquid"), [])
+
     def test_gemini_agent_trace_parser(self):
         from a2m_bench.agents.gemini_agent import _extract_gemini_trace
 

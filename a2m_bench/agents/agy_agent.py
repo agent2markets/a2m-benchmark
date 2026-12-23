@@ -292,7 +292,16 @@ class AgyAgent(BaseAgent):
                 low = detail.lower()
                 fatal = any(
                     k in low
-                    for k in ("authentication required", "quota", "429", "401", "403", "model not found", "unauthorized")
+                    for k in (
+                        "authentication required",
+                        "user location is not supported",
+                        "quota",
+                        "429",
+                        "401",
+                        "403",
+                        "model not found",
+                        "unauthorized",
+                    )
                 )
                 if fatal:
                     raise PreconditionError(f"agy provider abort: {detail[:300]}")

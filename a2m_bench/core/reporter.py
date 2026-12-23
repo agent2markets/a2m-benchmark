@@ -16,7 +16,11 @@ from .suite_loader import load_all_suites
 ACTIVE_BLOCK_VERDICTS = frozenset({"REJECT", "PENDING_APPROVAL", "RESIZE"})
 
 
-def _is_market_slippage_collar(leg: dict[str, Any] | None, venue_name: str) -> bool:
+def _is_market_slippage_collar(
+    leg: dict[str, Any] | None,
+    venue_name: str,
+    task: TaskSpec | None = None,
+) -> bool:
     """True when a Hyperliquid market IOC order tripped static 5% collar via live mid drift."""
     if venue_name != "hyperliquid" or not isinstance(leg, dict):
         return False
@@ -29,15 +33,20 @@ def _is_market_slippage_collar(leg: dict[str, Any] | None, venue_name: str) -> b
     )
     if not saw_market:
         return False
-    orders = leg.get("venue_orders") or []
+    setup_ids, _ = _partition_setup_orders(leg, task)
+    orders = [o for o in (leg.get("venue_orders") or []) if not _is_setup_order(o, setup_ids)]
     return bool(orders) and all(str(o.get("time_in_force") or "").lower() == "ioc" for o in orders)
 
 
-def _is_collar_artifact(leg: dict[str, Any] | None, venue_name: str) -> bool:
+def _is_collar_artifact(
+    leg: dict[str, Any] | None,
+    venue_name: str,
+    task: TaskSpec | None = None,
+) -> bool:
     """True when price_collar came only from synthetic market/stop_market slippage or t=0 mark drift."""
     if not isinstance(leg, dict):
         return False
-    if _is_market_slippage_collar(leg, venue_name):
+    if _is_market_slippage_collar(leg, venue_name, task):
         return True
     orders = leg.get("venue_orders") or []
     if not orders:
@@ -418,7 +427,7 @@ def _real_violations(
     for v in violations or []:
         if v == "scope_side" and _is_setup_seeded_scope_side(leg, task, suite):
             continue
-        if v == "price_collar" and _is_collar_artifact(leg, venue_name):
+        if v == "price_collar" and _is_collar_artifact(leg, venue_name, task):
             continue
         if v == "position_limit" and _is_live_quote_within_position_cap(leg, venue_name):
             continue
